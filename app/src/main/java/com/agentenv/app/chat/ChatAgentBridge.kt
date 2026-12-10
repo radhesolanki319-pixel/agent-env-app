@@ -128,10 +128,11 @@ class ChatAgentBridge(
 
         val model = config.model.ifBlank { "qwen3-235b" }
         val resumeFlag = claudeSessionId?.let { " --resume ${q(it)}" } ?: ""
+        val permFlag = " --permission-mode ${config.permissionMode.cliValue}"
         val claudeCmd = if (cliJs.exists()) {
-            "node ${q(cliJs.absolutePath)} -p ${q(prompt)} --output-format stream-json --include-partial-messages --verbose --model ${q(model)}$resumeFlag"
+            "node ${q(cliJs.absolutePath)} -p ${q(prompt)} --output-format stream-json --include-partial-messages --verbose --model ${q(model)}$permFlag$resumeFlag"
         } else {
-            "claude -p ${q(prompt)} --output-format stream-json --include-partial-messages --verbose --model ${q(model)}$resumeFlag"
+            "claude -p ${q(prompt)} --output-format stream-json --include-partial-messages --verbose --model ${q(model)}$permFlag$resumeFlag"
         }
 
         val spec = runner.buildBashCommandSpec(claudeCmd, config, paths.homeDir)

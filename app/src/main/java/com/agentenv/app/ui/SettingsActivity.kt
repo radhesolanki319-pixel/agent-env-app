@@ -19,7 +19,9 @@ import android.widget.TextView
 import android.widget.Toast
 import com.agentenv.app.AgentEnvApp
 import com.agentenv.app.config.AgentBackend
+import com.agentenv.app.config.PermissionMode
 import com.agentenv.app.config.ProviderPreset
+import com.agentenv.app.env.UpdateChecker
 import com.agentenv.app.config.UserConfig
 import com.agentenv.app.runtime.OutputSanitizer
 import com.agentenv.app.runtime.ShellRunner
@@ -38,6 +40,9 @@ class SettingsActivity : Activity() {
     private lateinit var app: AgentEnvApp
 
     private lateinit var agentSpinner: Spinner
+    private lateinit var permissionSpinner: Spinner
+    private lateinit var updateBtn: Button
+    private var pendingUpdateUrl: String? = null
     private lateinit var presetSpinner: Spinner
     private lateinit var baseUrlInput: EditText
     private lateinit var modelInput: EditText
@@ -113,6 +118,17 @@ class SettingsActivity : Activity() {
             )
         }
         form.addView(agentSpinner, fieldLp())
+
+        form.addView(makeLabel("Claude Code Permission Mode"))
+        permissionSpinner = Spinner(this).apply {
+            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 10, UiTheme.BORDER)
+            adapter = ArrayAdapter(
+                this@SettingsActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                PermissionMode.entries.map { it.displayName },
+            )
+        }
+        form.addView(permissionSpinner, fieldLp())
 
         form.addView(makeLabel("Provider Preset"))
         presetSpinner = Spinner(this).apply {
@@ -257,6 +273,22 @@ class SettingsActivity : Activity() {
         }
         form.addView(restoreBtn, buttonLp())
 
+        updateBtn = Button(this).apply {
+            text = "Check for App Update"
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
+            setOnClickListener {
+                val url = pendingUpdateUrl
+                if (url != null) {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                } else {
+                    checkForUpdate()
+                }
+            }
+        }
+        form.addView(updateBtn, buttonLp())
+
         healthOutput = TextView(this).apply {
             setTextColor(UiTheme.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -275,6 +307,7 @@ class SettingsActivity : Activity() {
     private fun populateFromSettings() {
         val cfg = app.settings.load()
         agentSpinner.setSelection(AgentBackend.entries.indexOf(cfg.agent).coerceAtLeast(0))
+        permissionSpinner.setSelection(PermissionMode.entries.indexOf(cfg.permissionMode).coerceAtLeast(0))
         presetSpinner.setSelection(ProviderPreset.entries.indexOf(cfg.preset).coerceAtLeast(0))
         baseUrlInput.setText(cfg.baseUrl)
         modelInput.setText(cfg.model)
@@ -300,11 +333,46 @@ class SettingsActivity : Activity() {
             preset = ProviderPreset.entries[presetSpinner.selectedItemPosition],
             baseUrl = baseUrlInput.text.toString().trim().ifBlank { ProviderPreset.FREELLMAPI.defaultBaseUrl },
             model = modelInput.text.toString().trim().ifBlank { ProviderPreset.FREELLMAPI.defaultModel },
+            permissionMode = PermissionMode.entries[permissionSpinner.selectedItemPosition],
             apiKey = apiKeyInput.text.toString().trim(),
         )
         app.settings.save(cfg)
         app.setupManager.syncProviderNow()
         Toast.makeText(this, "Saved and synced to ~/.agentenv/provider.env", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun checkForUpdate() {
+        healthOutput.visibility = View.VISIBLE
+        healthOutput.text = "Update check ho raha hai…"
+        thread(isDaemon = true) {
+            val result = runCatching { UpdateChecker.check(this) }
+            runOnUiThread {
+                result.onSuccess { r ->
+                    when {
+                        r.updateAvailable -> {
+                            pendingUpdateUrl = r.apkUrl
+                            updateBtn.text = "Naya version v${r.latestVersionName ?: "?"} — Download APK"
+                            healthOutput.text =
+                                "Naya version mila: v${r.latestVersionName ?: "?"} (${r.latestTag})\n" +
+                                "Abhi installed: v${r.currentVersionName}\n" +
+                                "Upar wala button dabao — APK download hoga, phir install dabana hai. " +
+                                "Purani app ke upar hi lagega, data bacha rahega."
+                        }
+                        r.latestVersionCode == null -> {
+                            healthOutput.text =
+                                "Latest release: ${r.latestTag} (version jaankari nahi mili)\n" +
+                                "Abhi installed: v${r.currentVersionName}"
+                        }
+                        else -> {
+                            healthOutput.text =
+                                "App up to date hai: v${r.currentVersionName} (latest ${r.latestTag})"
+                        }
+                    }
+                }.onFailure { e ->
+                    healthOutput.text = "Update check fail: ${e.message ?: "network error"}"
+                }
+            }
+        }
     }
 
     private fun runHealthCheck() {

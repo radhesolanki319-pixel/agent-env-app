@@ -11,8 +11,8 @@ android {
         applicationId = "com.agentenv.app"
         minSdk = 26
         targetSdk = 28 // sideload-only: proven Termux/AntiGem formula, direct exec of prefix binaries (W^X off)
-        versionCode = 6
-        versionName = "0.6.0"
+        versionCode = 7
+        versionName = "0.7.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

@@ -25,12 +25,27 @@ enum class ProviderPreset(val id: String, val displayName: String, val defaultBa
     }
 }
 
+// How much Claude Code may do without asking. In headless (-p) chat there
+// is no approval prompt to answer, so "default" can silently block edits;
+// acceptEdits is the safe middle, bypass is the user's explicit choice.
+enum class PermissionMode(val id: String, val displayName: String, val cliValue: String) {
+    ACCEPT_EDITS("accept_edits", "File edits auto-allow (recommended)", "acceptEdits"),
+    BYPASS("bypass", "Full bypass — sab kuch auto (apna phone, apni marzi)", "bypassPermissions"),
+    DEFAULT("default", "Default / ask (edits ruk sakte hain)", "default");
+
+    companion object {
+        fun fromId(id: String?): PermissionMode =
+            entries.firstOrNull { it.id == id } ?: ACCEPT_EDITS
+    }
+}
+
 data class UserConfig(
     val agent: AgentBackend,
     val preset: ProviderPreset,
     val baseUrl: String,
     val model: String,
     val apiKey: String,
+    val permissionMode: PermissionMode = PermissionMode.ACCEPT_EDITS,
 ) {
     // Claude Code expects ANTHROPIC_BASE_URL without the trailing /v1 suffix.
     fun anthropicRootUrl(): String {
@@ -62,12 +77,14 @@ class AppSettings(context: Context) {
             ?.takeIf { it.isNotBlank() }
             ?: ProviderPreset.FREELLMAPI.defaultModel
         val apiKey = prefs.getString(KEY_API_KEY, "") ?: ""
+        val permissionMode = PermissionMode.fromId(prefs.getString(KEY_PERMISSION_MODE, null))
         return UserConfig(
             agent = agent,
             preset = preset,
             baseUrl = baseUrl,
             model = model,
             apiKey = apiKey,
+            permissionMode = permissionMode,
         )
     }
 
@@ -78,6 +95,7 @@ class AppSettings(context: Context) {
             .putString(KEY_BASE_URL, config.baseUrl.trim())
             .putString(KEY_MODEL, config.model.trim())
             .putString(KEY_API_KEY, config.apiKey.trim())
+            .putString(KEY_PERMISSION_MODE, config.permissionMode.id)
             .apply()
     }
 
@@ -92,5 +110,6 @@ class AppSettings(context: Context) {
         private const val KEY_BASE_URL = "provider_base_url"
         private const val KEY_MODEL = "provider_model"
         private const val KEY_API_KEY = "provider_api_key"
+        private const val KEY_PERMISSION_MODE = "permission_mode"
     }
 }
