@@ -27,8 +27,8 @@ Sideload-only Android app with an embedded Termux-style bionic Linux environment
      - Because `com.agentenv.app` (16 chars) differs in length from `com.termux` (10 chars), upstream `.deb` packages unpacking to `data/data/com.termux/...` would fail with permission denied.
      - `BootstrapInstaller` moves stock `bin/dpkg` to `bin/dpkg-real`, installs `assets/scripts/dpkg-wrapper.sh` as `bin/dpkg`, writes `etc/apt/apt.conf` + `etc/apt/apt.conf.d/99-agentenv.conf`, and installs `etc/profile.d/97-agentenv-dpkg-guard.sh` to restore the wrapper if `dpkg` upgrades itself.
 
-3. **Android 15 W^X Exec Restrictions & `targetSdk 34` (`LinkerShimGenerator.kt`, `EnvPaths.kt`)**
-   - This project configures `minSdk = 26`, `targetSdk = 34`, `compileSdk = 34`.
+3. **Android 15 W^X Exec Restrictions & `targetSdk 28` (v0.3.0, `LinkerShimGenerator.kt`, `EnvPaths.kt`)**
+   - This project configures `minSdk = 26`, `targetSdk = 28`, `compileSdk = 34` (sideload-only; changed from 34 in v0.3.0 per ENVIRONMENT_PLAN's device-proven AntiGem/Termux formula).
    - Starting at `targetSdk 29+` (including Android 15 with `targetSdk 34`), SELinux (`app_data_file`) denies direct `execve()` of binaries inside writable app-private directories (`/data/data/com.agentenv.app/files/usr/bin/*`).
    - **Implemented Mitigation**:
      - `EnvPaths.linkerPath()` detects Android 10+ (`Build.VERSION.SDK_INT >= Q`) and `ShellRunner` invokes `bash` through `/system/bin/linker64` (`/system/bin/linker64 $PREFIX/bin/bash ...`).
@@ -86,8 +86,7 @@ Local Gradle builds are disabled in this VM sandbox due to Gradle daemon/RAM lim
 
 1. **Subprocess `execve()` under `targetSdk 34` on Android 15**:
    - Invoking `bash` via `/system/bin/linker64` and wrapping commands in `agentenv-shims.sh` allows shell-executed commands to run under `targetSdk 34`.
-   - **Risk**: When native ELF binaries (such as `apt`/`apt-get` calling `dpkg`, `node`/`claude` spawning `rg`/`git`/`sh`, or `agy` spawning subprocesses via C/Go `execve()` directly instead of through bash) try to execute binaries inside `files/usr/bin`, Android 15 SELinux with `targetSdk 34` can still deny `execve()` with `EACCES`.
-   - **Fallback options if hit on-device**: (a) change `targetSdk = 28` in `app/build.gradle.kts` (the proven sideload approach used by AntiGem/Jenna and Termux-fork apps), or (b) add an `LD_PRELOAD` `execve` shim compiled into `nativeLibraryDir` (`jniLibs`).
+   - **Resolved in v0.3.0**: switched to `targetSdk = 28` (proven sideload approach used by AntiGem/Jenna on the user's Android 15 phone), so native child `execve()` (apt→dpkg, node→rg/git, agy subprocesses) is no longer W^X-blocked. Still needs on-device proof with this exact APK.
 2. **Gradle / C++ / Resource Build**:
    - All `.kt` files were compile-verified locally with standalone `kotlinc 1.9.20` against `android-34/android.jar`, and shell scripts were syntax-checked with `bash -n`.
    - Full Gradle APK linking, XML manifest/resource merging, and NDK `pty.cpp` compilation have **not** been executed locally (blocked by sandbox Gradle daemon/RAM limits) and require a CI or Android Studio build.

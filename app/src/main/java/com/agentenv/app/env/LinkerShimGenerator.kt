@@ -52,9 +52,16 @@ object LinkerShimGenerator {
             }
         }
 
-        addDir(File(paths.homeDir, ".local/bin"))
-        addDir(binDir)
-        addDir(File(paths.prefixDir, "bin/applets"))
+        // Direct-exec mode (targetSdk 28): no wrapper functions at all.
+        // PATH + rewritten shebangs work natively; wrapping every command
+        // in a bash function would break exec semantics for apt/dpkg/node
+        // child processes. Writing header-only also clears stale shims
+        // left by older targetSdk-34 builds on update.
+        if (linker != null) {
+            addDir(File(paths.homeDir, ".local/bin"))
+            addDir(binDir)
+            addDir(File(paths.prefixDir, "bin/applets"))
+        }
 
         shimFile.parentFile?.mkdirs()
         shimFile.writeText(sb.toString())

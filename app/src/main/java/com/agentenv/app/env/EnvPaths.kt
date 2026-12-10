@@ -27,6 +27,11 @@ class EnvPaths(context: Context) {
     // of binaries in writable app-private directories. Invoking via /system/bin/linker64
     // bypasses the direct exec restriction on the outer binary.
     fun linkerPath(): String? = when {
+        // targetSdk 28 (sideload-only): Android does not apply the W^X
+        // app_data_file exec block, so prefix binaries exec directly --
+        // the device-proven Termux/AntiGem route. Linker route stays as
+        // fallback only if targetSdk is ever raised to 29+.
+        appContext.applicationInfo.targetSdkVersion < Build.VERSION_CODES.Q -> null
         Build.VERSION.SDK_INT < Build.VERSION_CODES.Q -> null
         File("/system/bin/linker64").exists() -> "/system/bin/linker64"
         File("/apex/com.android.runtime/bin/linker64").exists() -> "/apex/com.android.runtime/bin/linker64"
