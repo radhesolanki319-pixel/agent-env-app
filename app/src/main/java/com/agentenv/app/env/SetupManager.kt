@@ -59,6 +59,7 @@ class SetupManager(
     fun ensureReadyAsync(forceToolSetup: Boolean = false) {
         if (running) return
         running = true
+        SetupService.start(context)
         executor.execute {
             try {
                 val config = settings.load()
@@ -94,6 +95,7 @@ class SetupManager(
                 updateState(SetupPhase.FAILED, "Setup error: ${t.message ?: "unknown error"}")
             } finally {
                 running = false
+                SetupService.stop(context)
             }
         }
     }

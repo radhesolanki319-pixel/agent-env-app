@@ -37,6 +37,15 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
+        <service
+            android:name=".env.SetupService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Long-running first-time Linux environment setup" />
+        </service>
+
         <activity
             android:name=".ui.SettingsActivity"
             android:exported="false"
