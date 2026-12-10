@@ -116,10 +116,19 @@ class MainActivity : Activity() {
         val spacer = View(this)
         topBar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
 
+        val newChatBtn = makeHeaderAction("+ New") { confirmNewChat() }
+        topBar.addView(newChatBtn)
+
         val terminalBtn = makeHeaderAction("Terminal") {
             startActivity(Intent(this, TerminalActivity::class.java))
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(8)
         }
-        topBar.addView(terminalBtn)
+        val terminalLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(8) }
+        topBar.addView(terminalBtn, terminalLp)
 
         val settingsBtn = makeHeaderAction("Settings") {
             startActivity(Intent(this, SettingsActivity::class.java))
@@ -212,6 +221,30 @@ class MainActivity : Activity() {
         root.addView(composer)
         refreshHeaderState()
         return root
+    }
+
+    // Fresh conversation: clears saved bubbles AND the persisted Claude/agy
+    // session ids, so the next message starts a new CLI session instead of
+    // resuming the old context. Provider/model/key settings are untouched.
+    private fun confirmNewChat() {
+        if (bridge.isRunning()) {
+            android.widget.Toast.makeText(
+                this, "Agent is working — Stop it first, then start a new chat.",
+                android.widget.Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("New chat?")
+            .setMessage("Current chat history will be cleared and Claude / Antigravity will start a fresh session. Files and settings stay as they are.")
+            .setPositiveButton("New chat") { _, _ ->
+                bridge.resetConversations()
+                app.chatStore.clear()
+                activeBubbleId = null
+                renderSavedMessages()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun makeHeaderAction(label: String, onClick: () -> Unit): TextView =
@@ -409,6 +442,17 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTextIsSelectable(true)
             maxWidth = (resources.displayMetrics.widthPixels * 0.80f).toInt()
+            // Long-press copies the whole bubble (selectable text alone is
+            // fiddly on a phone for long agent replies).
+            setOnLongClickListener {
+                val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
+                    as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("AgentEnv", text))
+                android.widget.Toast.makeText(
+                    this@MainActivity, "Copied", android.widget.Toast.LENGTH_SHORT,
+                ).show()
+                true
+            }
         }
         bubbleContainer.addView(body)
         bubbleViews[msg.id] = body

@@ -23,7 +23,15 @@ import com.agentenv.app.config.ProviderPreset
 import com.agentenv.app.config.UserConfig
 import com.agentenv.app.runtime.OutputSanitizer
 import com.agentenv.app.runtime.ShellRunner
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import java.io.File
+import java.nio.file.Files
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import kotlin.concurrent.thread
 
 class SettingsActivity : Activity() {
@@ -36,6 +44,7 @@ class SettingsActivity : Activity() {
     private lateinit var apiKeyInput: EditText
     private lateinit var keyToggleBtn: TextView
     private lateinit var healthOutput: TextView
+    private lateinit var batteryBtn: Button
 
     private var keyVisible = false
     private var spinnerInitialized = false
@@ -195,6 +204,46 @@ class SettingsActivity : Activity() {
         }
         form.addView(storageBtn, buttonLp())
 
+        batteryBtn = Button(this).apply {
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
+            setOnClickListener { requestBatteryExemption() }
+        }
+        form.addView(batteryBtn, buttonLp())
+        refreshBatteryButton()
+
+        val backupBtn = Button(this).apply {
+            text = "Backup Home to Zip (projects, chats — no API key)"
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
+            setOnClickListener {
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/zip"
+                    putExtra(Intent.EXTRA_TITLE, "agentenv-home-backup.zip")
+                }
+                startActivityForResult(intent, REQ_BACKUP)
+            }
+        }
+        form.addView(backupBtn, buttonLp())
+
+        val restoreBtn = Button(this).apply {
+            text = "Restore Home from Zip Backup"
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
+            setOnClickListener {
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "application/zip"
+                }
+                startActivityForResult(intent, REQ_RESTORE)
+            }
+        }
+        form.addView(restoreBtn, buttonLp())
+
         healthOutput = TextView(this).apply {
             setTextColor(UiTheme.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -315,6 +364,133 @@ class SettingsActivity : Activity() {
             }
             runOnUiThread { healthOutput.text = text }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::batteryBtn.isInitialized) refreshBatteryButton()
+    }
+
+    // OriginOS/Android battery savers can kill long agent turns. Asking for
+    // the exemption is the user's one tap; status is shown honestly.
+    private fun refreshBatteryButton() {
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        val exempt = pm.isIgnoringBatteryOptimizations(packageName)
+        batteryBtn.text = if (exempt) {
+            "Battery: unrestricted ✓ (long agent turns protected)"
+        } else {
+            "Battery: allow unrestricted (protect long agent turns)"
+        }
+    }
+
+    private fun requestBatteryExemption() {
+        val pm = getSystemService(POWER_SERVICE) as PowerManager
+        if (pm.isIgnoringBatteryOptimizations(packageName)) {
+            Toast.makeText(this, "Already unrestricted", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val direct = Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            Uri.parse("package:$packageName"),
+        )
+        runCatching { startActivity(direct) }.onFailure {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }.onFailure {
+                Toast.makeText(this, "Open system Battery settings for AgentEnv", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        when (requestCode) {
+            REQ_BACKUP -> backupHome(uri)
+            REQ_RESTORE -> restoreHome(uri)
+        }
+    }
+
+    // Paths never backed up / never restored over: the API key lives in
+    // provider.env and ~/.claude/settings.json, caches are regenerable.
+    private fun isExcluded(rel: String): Boolean =
+        rel == ".agentenv/provider.env" ||
+            rel == ".claude/settings.json" ||
+            rel == ".cache" || rel.startsWith(".cache/") ||
+            rel == ".npm/_cacache" || rel.startsWith(".npm/_cacache/") ||
+            rel == ".agentenv/logs" || rel.startsWith(".agentenv/logs/")
+
+    private fun backupHome(uri: Uri) {
+        healthOutput.visibility = View.VISIBLE
+        healthOutput.text = "Backing up home..."
+        thread(isDaemon = true) {
+            val home = app.paths.homeDir
+            var count = 0
+            val result = runCatching {
+                val out = contentResolver.openOutputStream(uri)
+                    ?: error("Could not open destination")
+                ZipOutputStream(out.buffered()).use { zip ->
+                    home.walkTopDown()
+                        .onEnter { dir ->
+                            val rel = dir.relativeTo(home).path
+                            rel.isEmpty() || !isExcluded(rel)
+                        }
+                        .forEach { file ->
+                            if (!file.isFile) return@forEach
+                            if (Files.isSymbolicLink(file.toPath())) return@forEach
+                            val rel = file.relativeTo(home).path
+                            if (isExcluded(rel)) return@forEach
+                            zip.putNextEntry(ZipEntry(rel))
+                            file.inputStream().use { it.copyTo(zip) }
+                            zip.closeEntry()
+                            count++
+                        }
+                }
+                "Backup done: $count files. API key was NOT included."
+            }.getOrElse { "Backup failed: ${it.message}" }
+            runOnUiThread { healthOutput.text = result }
+        }
+    }
+
+    private fun restoreHome(uri: Uri) {
+        healthOutput.visibility = View.VISIBLE
+        healthOutput.text = "Restoring home..."
+        thread(isDaemon = true) {
+            val home = app.paths.homeDir
+            var count = 0
+            val result = runCatching {
+                val input = contentResolver.openInputStream(uri)
+                    ?: error("Could not open backup file")
+                val homeCanonical = home.canonicalPath
+                ZipInputStream(input.buffered()).use { zip ->
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        val rel = entry.name
+                        // Zip-slip guard + never overwrite key files.
+                        if (entry.isDirectory || isExcluded(rel)) continue
+                        val target = File(home, rel)
+                        if (!target.canonicalPath.startsWith(homeCanonical + File.separator)) continue
+                        target.parentFile?.mkdirs()
+                        target.outputStream().use { zip.copyTo(it) }
+                        if (rel.startsWith(".local/bin/")) {
+                            runCatching { target.setExecutable(true, false) }
+                        }
+                        count++
+                    }
+                }
+                // Regenerate provider files from current Settings so a
+                // restored home can never reset provider/model/key.
+                app.setupManager.syncProviderNow()
+                "Restore done: $count files. Settings/provider unchanged."
+            }.getOrElse { "Restore failed: ${it.message}" }
+            runOnUiThread { healthOutput.text = result }
+        }
+    }
+
+    companion object {
+        private const val REQ_BACKUP = 41
+        private const val REQ_RESTORE = 42
     }
 
     private fun makeLabel(textValue: String): TextView = TextView(this).apply {
