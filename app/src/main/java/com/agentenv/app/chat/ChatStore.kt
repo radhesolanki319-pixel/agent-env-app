@@ -12,6 +12,7 @@ data class ChatMessage(
     val text: String,
     val agentLabel: String = "",
     val isStreaming: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
 )
 
 class ChatStore(private val paths: EnvPaths) {
@@ -71,6 +72,7 @@ class ChatStore(private val paths: EnvPaths) {
                         text = obj.optString("text", ""),
                         agentLabel = obj.optString("agentLabel", ""),
                         isStreaming = false,
+                        createdAt = obj.optLong("createdAt", 0L),
                     )
                 )
             }
@@ -89,6 +91,7 @@ class ChatStore(private val paths: EnvPaths) {
                 obj.put("isUser", m.isUser)
                 obj.put("text", m.text)
                 obj.put("agentLabel", m.agentLabel)
+                obj.put("createdAt", m.createdAt)
                 arr.put(obj)
             }
             historyFile.writeText(arr.toString())

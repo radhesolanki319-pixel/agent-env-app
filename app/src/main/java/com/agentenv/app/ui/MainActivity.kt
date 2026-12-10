@@ -42,6 +42,7 @@ class MainActivity : Activity() {
     private val bubbleViews = HashMap<String, TextView>()
     private var activeBubbleId: String? = null
     private var isResumedFlag = false
+    private var retryPrompt: String? = null
 
     private val setupListener: (SetupState) -> Unit = { state ->
         updateSetupBanner(state)
@@ -257,6 +258,14 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setPadding(dp(16), dp(4), dp(16), dp(4))
             visibility = View.GONE
+            setOnClickListener {
+                val prompt = retryPrompt
+                if (prompt != null && !bridge.isRunning()) {
+                    retryPrompt = null
+                    visibility = View.GONE
+                    sendPrompt(prompt, addUserBubble = false)
+                }
+            }
         }
         root.addView(statusLine)
 
@@ -297,6 +306,25 @@ class MainActivity : Activity() {
         }
         composer.addView(
             attachBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply {
+                marginEnd = dp(8)
+            },
+        )
+        // Voice input: system speech recognizer (Hindi first — the user
+        // speaks Hinglish); result lands in the draft, never auto-sends,
+        // so a misheard word can be fixed before sending.
+        val micBtn = Button(this).apply {
+            text = "Mic"
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            background = UiTheme.roundedBox(this@MainActivity, UiTheme.SURFACE_ALT, 18, UiTheme.BORDER)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            contentDescription = "Voice input"
+            setOnClickListener { startVoiceInput() }
+        }
+        composer.addView(
+            micBtn,
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply {
                 marginEnd = dp(8)
             },
@@ -452,10 +480,15 @@ class MainActivity : Activity() {
         val text = inputField.text.toString().trim()
         if (text.isEmpty()) return
         inputField.setText("")
+        sendPrompt(text, addUserBubble = true)
+    }
 
+    private fun sendPrompt(text: String, addUserBubble: Boolean) {
         val cfg = app.settings.load()
-        val userMsg = app.chatStore.add(ChatMessage(isUser = true, text = text))
-        addBubbleView(userMsg)
+        if (addUserBubble) {
+            val userMsg = app.chatStore.add(ChatMessage(isUser = true, text = text))
+            addBubbleView(userMsg)
+        }
 
         val agentMsg = app.chatStore.add(
             ChatMessage(
@@ -501,7 +534,17 @@ class MainActivity : Activity() {
                     }
                     app.chatStore.updateText(agentMsg.id, display, streaming = false)
                     setBubbleText(bubbleViews[agentMsg.id], display, isUser = false)
-                    statusLine.visibility = View.GONE
+                    if (error != null) {
+                        // One tap resends the same prompt (no duplicate
+                        // user bubble) — network/agent hiccups are common
+                        // on mobile data and retyping is the worst part.
+                        retryPrompt = text
+                        statusLine.text = "Turn fail hua — dobara bhejne ke liye yahan tap karo"
+                        statusLine.visibility = View.VISIBLE
+                    } else {
+                        retryPrompt = null
+                        statusLine.visibility = View.GONE
+                    }
                     activeBubbleId = null
                     setStreamingUi(false)
                     SetupService.release(this@MainActivity)
@@ -569,6 +612,17 @@ class MainActivity : Activity() {
             }
         }
         bubbleContainer.addView(body)
+        if (msg.createdAt > 0L) {
+            val time = TextView(this).apply {
+                text = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                    .format(java.util.Date(msg.createdAt))
+                setTextColor(UiTheme.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                gravity = if (msg.isUser) Gravity.END else Gravity.START
+                setPadding(0, dp(2), 0, 0)
+            }
+            bubbleContainer.addView(time)
+        }
         bubbleViews[msg.id] = body
 
         row.addView(bubbleContainer)
@@ -577,6 +631,23 @@ class MainActivity : Activity() {
 
     private fun scrollToBottom() {
         scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun startVoiceInput() {
+        val intent = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM,
+            )
+            putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+            putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "Bolo...")
+        }
+        runCatching { startActivityForResult(intent, REQ_VOICE) }
+            .onFailure {
+                android.widget.Toast.makeText(
+                    this, "Voice input is phone par nahi mila", android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }
     }
 
     private fun pickAttachment() {
@@ -594,6 +665,17 @@ class MainActivity : Activity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_VOICE) {
+            if (resultCode != RESULT_OK) return
+            val spoken = data
+                ?.getStringArrayListExtra(android.speech.RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()?.trim().orEmpty()
+            if (spoken.isEmpty()) return
+            val existing = inputField.text.toString().trim()
+            inputField.setText(if (existing.isEmpty()) spoken else "$existing $spoken")
+            inputField.setSelection(inputField.text.length)
+            return
+        }
         if (requestCode != REQ_ATTACH || resultCode != RESULT_OK) return
         val uri = data?.data ?: return
         kotlin.concurrent.thread(isDaemon = true) {
@@ -668,6 +750,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_ATTACH = 51
+        private const val REQ_VOICE = 52
         private const val UI_PREFS = "agentenv_ui"
         private const val KEY_DRAFT = "chat_draft"
         private const val DONE_CHANNEL_ID = "agent_done"
