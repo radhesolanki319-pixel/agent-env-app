@@ -90,21 +90,25 @@ fi
 mkdir -p "$PREFIX/etc/profile.d"
 cat > "$PREFIX/etc/profile.d/95-agentenv-claude-repair.sh" <<'REPAIR_EOF'
 _agentenv_claude_repair() {
-    _marker="$HOME/.agentenv/.claude-js-ok"
-    [ -f "$_marker" ] && return 0
     _cli="$PREFIX/lib/node_modules/@anthropic-ai/claude-code/cli.js"
     [ -f "$_cli" ] || return 0
     _size=$(wc -c < "$_cli" 2>/dev/null || echo 0)
-    if [ "$_size" -ge 1000000 ] 2>/dev/null; then
-        mkdir -p "$HOME/.agentenv" 2>/dev/null
-        touch "$_marker" 2>/dev/null
-        return 0
+    # Healthy pure-JS build: nothing to do (checked every login, so a later
+    # bad upgrade is still caught and repaired).
+    [ "$_size" -ge 1000000 ] 2>/dev/null && return 0
+    # Broken launcher build. Retry at most once per 6h so an offline phone
+    # does not stall every shell on a failing npm install.
+    _retry="$HOME/.agentenv/.claude-repair-attempt"
+    if [ -f "$_retry" ]; then
+        _now=$(date +%s 2>/dev/null || echo 0)
+        _last=$(cat "$_retry" 2>/dev/null || echo 0)
+        case "$_last" in ''|*[!0-9]*) _last=0 ;; esac
+        [ $((_now - _last)) -lt 21600 ] 2>/dev/null && return 0
     fi
     command -v npm >/dev/null 2>&1 || return 0
-    if npm install -g --force @anthropic-ai/claude-code@2.1.112 >/dev/null 2>&1; then
-        mkdir -p "$HOME/.agentenv" 2>/dev/null
-        touch "$_marker" 2>/dev/null
-    fi
+    mkdir -p "$HOME/.agentenv" 2>/dev/null
+    date +%s > "$_retry" 2>/dev/null
+    npm install -g --force @anthropic-ai/claude-code@2.1.112 >/dev/null 2>&1 || true
 }
 _agentenv_claude_repair
 unset -f _agentenv_claude_repair 2>/dev/null
@@ -116,8 +120,18 @@ LOCAL_BIN="$HOME/.local/bin"
 AGY_BIN="$LOCAL_BIN/agy"
 mkdir -p "$LOCAL_BIN"
 
+AGY_OK=0
 if [ -x "$AGY_BIN" ]; then
-    echo "agy already present at $AGY_BIN"
+    if "$AGY_BIN" --version >/dev/null 2>&1; then
+        AGY_OK=1
+        echo "agy already present and working: $("$AGY_BIN" --version 2>/dev/null | head -n1)"
+    else
+        echo "agy present but not runnable; reinstalling"
+        mv -f "$AGY_BIN" "$AGY_BIN.broken" 2>/dev/null || rm -f "$AGY_BIN"
+    fi
+fi
+if [ "$AGY_OK" -eq 1 ]; then
+    :
 else
     case "$(uname -m)" in
         aarch64|arm64) ARCH="arm64" ;;

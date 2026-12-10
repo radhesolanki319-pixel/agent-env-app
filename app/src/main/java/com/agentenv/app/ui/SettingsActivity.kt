@@ -23,6 +23,7 @@ import com.agentenv.app.config.ProviderPreset
 import com.agentenv.app.config.UserConfig
 import com.agentenv.app.runtime.OutputSanitizer
 import com.agentenv.app.runtime.ShellRunner
+import java.io.File
 import kotlin.concurrent.thread
 
 class SettingsActivity : Activity() {
@@ -185,6 +186,15 @@ class SettingsActivity : Activity() {
         }
         form.addView(checkBtn, buttonLp())
 
+        val storageBtn = Button(this).apply {
+            text = "Storage Size & Clear Caches (apt / npm / ~/.cache)"
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
+            setOnClickListener { showStorageAndClearCaches() }
+        }
+        form.addView(storageBtn, buttonLp())
+
         healthOutput = TextView(this).apply {
             setTextColor(UiTheme.TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -260,6 +270,50 @@ class SettingsActivity : Activity() {
             runOnUiThread {
                 healthOutput.text = result.trim()
             }
+        }
+    }
+
+    // Shows environment size, then clears only regenerable caches
+    // (apt archives, npm cache, ~/.cache) -- never home data, sessions,
+    // provider settings, or installed tools.
+    private fun showStorageAndClearCaches() {
+        healthOutput.visibility = View.VISIBLE
+        healthOutput.text = "Measuring storage..."
+        thread(isDaemon = true) {
+            fun dirSize(f: File): Long {
+                if (!f.exists()) return 0L
+                if (f.isFile) return f.length()
+                return f.listFiles()?.sumOf { dirSize(it) } ?: 0L
+            }
+            fun fmt(bytes: Long): String = when {
+                bytes >= 1_000_000_000 -> String.format("%.2f GB", bytes / 1e9)
+                bytes >= 1_000_000 -> String.format("%.1f MB", bytes / 1e6)
+                bytes >= 1_000 -> String.format("%.1f KB", bytes / 1e3)
+                else -> "$bytes B"
+            }
+            val prefix = app.paths.prefixDir
+            val home = app.paths.homeDir
+            val before = dirSize(prefix) + dirSize(home)
+            val cacheDirs = listOf(
+                File(prefix, "var/cache/apt/archives"),
+                File(home, ".cache"),
+                File(home, ".npm/_cacache"),
+            )
+            var freed = 0L
+            for (dir in cacheDirs) {
+                if (!dir.isDirectory) continue
+                freed += dirSize(dir)
+                dir.listFiles()?.forEach { it.deleteRecursively() }
+            }
+            val after = dirSize(prefix) + dirSize(home)
+            val text = buildString {
+                append("Environment storage: ").append(fmt(after))
+                append(" (Linux ").append(fmt(dirSize(prefix)))
+                append(", home ").append(fmt(dirSize(home))).append(")\n")
+                append("Caches cleared: ").append(fmt(freed.coerceAtLeast(before - after)))
+                append("\nInstalled tools, chats and settings untouched.")
+            }
+            runOnUiThread { healthOutput.text = text }
         }
     }
 

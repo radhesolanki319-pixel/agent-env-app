@@ -21,11 +21,45 @@ class ChatAgentBridge(
     @Volatile
     private var activeProcess: Process? = null
 
-    @Volatile
-    private var claudeSessionId: String? = null
+    // Session ids persist on disk so a conversation resumes after the app
+    // process is killed / reopened (plan Phase 2), not only in-memory.
+    private val claudeSessionFile = File(paths.agentEnvDir, "claude-session-id")
+    private val agySessionFile = File(paths.agentEnvDir, "agy-conversation-id")
 
     @Volatile
-    private var agyConversationId: String? = null
+    private var claudeSessionId: String? = readSession(claudeSessionFile)
+
+    @Volatile
+    private var agyConversationId: String? = readSession(agySessionFile)
+
+    private fun readSession(file: File): String? =
+        runCatching { file.readText().trim().takeIf { it.isNotBlank() } }.getOrNull()
+
+    private fun saveClaudeSession(id: String) {
+        claudeSessionId = id
+        runCatching { paths.agentEnvDir.mkdirs(); claudeSessionFile.writeText(id) }
+    }
+
+    private fun saveAgySession(id: String) {
+        agyConversationId = id
+        runCatching { paths.agentEnvDir.mkdirs(); agySessionFile.writeText(id) }
+    }
+
+    private fun clearClaudeSession() {
+        claudeSessionId = null
+        runCatching { claudeSessionFile.delete() }
+    }
+
+    private fun clearAgySession() {
+        agyConversationId = null
+        runCatching { agySessionFile.delete() }
+    }
+
+    private fun looksLikeStaleResume(text: String): Boolean {
+        val t = text.lowercase()
+        return "resume" in t || "no conversation" in t ||
+            "session not found" in t || "conversation not found" in t
+    }
 
     private val stopRequested = AtomicBoolean(false)
 
@@ -46,8 +80,8 @@ class ChatAgentBridge(
     }
 
     fun resetConversations() {
-        claudeSessionId = null
-        agyConversationId = null
+        clearClaudeSession()
+        clearAgySession()
     }
 
     fun send(
@@ -60,8 +94,8 @@ class ChatAgentBridge(
         executor.execute {
             try {
                 when (config.agent) {
-                    AgentBackend.CLAUDE -> runClaude(prompt, config, onChunk, onDone)
-                    AgentBackend.AGY -> runAgy(prompt, config, onChunk, onDone)
+                    AgentBackend.CLAUDE -> runClaude(prompt, config, onChunk, onDone, allowResumeRetry = true)
+                    AgentBackend.AGY -> runAgy(prompt, config, onChunk, onDone, allowResumeRetry = true)
                     AgentBackend.SHELL -> runShell(prompt, config, onChunk, onDone)
                 }
             } catch (t: Throwable) {
@@ -77,6 +111,7 @@ class ChatAgentBridge(
         config: UserConfig,
         onChunk: (String) -> Unit,
         onDone: (String, String?) -> Unit,
+        allowResumeRetry: Boolean,
     ) {
         val cliJs = File(paths.prefixDir, "lib/node_modules/@anthropic-ai/claude-code/cli.js")
         val claudeBin = File(paths.prefixDir, "bin/claude")
@@ -124,7 +159,7 @@ class ChatAgentBridge(
                 when (type) {
                     "system" -> {
                         val sid = json.optString("session_id")
-                        if (sid.isNotBlank()) claudeSessionId = sid
+                        if (sid.isNotBlank()) saveClaudeSession(sid)
                     }
                     "stream_event" -> {
                         val ev = json.optJSONObject("event")
@@ -155,7 +190,7 @@ class ChatAgentBridge(
                     }
                     "result" -> {
                         val sid = json.optString("session_id")
-                        if (sid.isNotBlank()) claudeSessionId = sid
+                        if (sid.isNotBlank()) saveClaudeSession(sid)
                         val isErr = json.optBoolean("is_error", false)
                         val resText = OutputSanitizer.cleanChunk(json.optString("result"))
                         if (isErr) {
@@ -176,6 +211,11 @@ class ChatAgentBridge(
             return
         }
         if (streamError != null) {
+            if (allowResumeRetry && accumulated.isEmpty() && looksLikeStaleResume(streamError!!)) {
+                clearClaudeSession()
+                runClaude(prompt, config, onChunk, onDone, allowResumeRetry = false)
+                return
+            }
             onDone(accumulated.toString().trim(), streamError)
             return
         }
@@ -183,6 +223,11 @@ class ChatAgentBridge(
         if (exitCode != 0 && finalText.isEmpty()) {
             val diag = nonJsonDiagnostics.takeLast(6).joinToString("\n").ifBlank {
                 "Claude Code exited with code $exitCode"
+            }
+            if (allowResumeRetry && looksLikeStaleResume(diag)) {
+                clearClaudeSession()
+                runClaude(prompt, config, onChunk, onDone, allowResumeRetry = false)
+                return
             }
             onDone("", diag)
         } else {
@@ -195,6 +240,7 @@ class ChatAgentBridge(
         config: UserConfig,
         onChunk: (String) -> Unit,
         onDone: (String, String?) -> Unit,
+        allowResumeRetry: Boolean,
     ) {
         val agyBin = File(paths.homeDir, ".local/bin/agy")
         if (!agyBin.exists()) {
@@ -234,7 +280,7 @@ class ChatAgentBridge(
                 when (root.optString("event")) {
                     "init" -> {
                         val cid = root.optString("conversation_id")
-                        if (cid.isNotBlank()) agyConversationId = cid
+                        if (cid.isNotBlank()) saveAgySession(cid)
                     }
                     "step_update" -> {
                         val step = root.optJSONObject("step_update") ?: continue
@@ -247,7 +293,7 @@ class ChatAgentBridge(
                     "result" -> {
                         val result = root.optJSONObject("result") ?: root
                         val cid = result.optString("conversation_id")
-                        if (cid.isNotBlank()) agyConversationId = cid
+                        if (cid.isNotBlank()) saveAgySession(cid)
                         val status = result.optString("status", "")
                         if (status.equals("SUCCESS", ignoreCase = true)) {
                             val resp = OutputSanitizer.cleanChunk(result.optString("response"))
@@ -276,6 +322,11 @@ class ChatAgentBridge(
             return
         }
         if (streamError != null) {
+            if (allowResumeRetry && accumulated.isEmpty() && looksLikeStaleResume(streamError!!)) {
+                clearAgySession()
+                runAgy(prompt, config, onChunk, onDone, allowResumeRetry = false)
+                return
+            }
             onDone(accumulated.toString().trim(), streamError)
             return
         }
@@ -283,6 +334,11 @@ class ChatAgentBridge(
         if (finalText.isEmpty() && exitCode != 0) {
             val diag = nonJsonDiagnostics.takeLast(6).joinToString("\n").ifBlank {
                 "Antigravity exited with code $exitCode"
+            }
+            if (allowResumeRetry && looksLikeStaleResume(diag)) {
+                clearAgySession()
+                runAgy(prompt, config, onChunk, onDone, allowResumeRetry = false)
+                return
             }
             onDone("", diag)
         } else {

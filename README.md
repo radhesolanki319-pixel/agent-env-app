@@ -63,6 +63,7 @@ Sideload-only Android app with an embedded Termux-style bionic Linux environment
   - Native C++ JNI PTY library (`app/src/main/cpp/pty.cpp`, `CMakeLists.txt`).
   - Bootstrap extractor, symlink/shebang/apt rewriter, `dpkg-wrapper.sh`, `LinkerShimGenerator`, `EnvPaths`, `SetupManager`, `setup-env.sh`.
   - Chat UI (`MainActivity`), CLI streaming bridge (`ChatAgentBridge`), ANSI sanitizer (`OutputSanitizer`), persistent chat history (`ChatStore`), hidden `TerminalActivity`, and `SettingsActivity`.
+  - **v0.4.0**: Claude/agy session ids persist in `~/.agentenv/` so conversations resume after app restart; a stale `--resume` id is cleared and the turn retried once fresh instead of erroring. `setup-env.sh` now verifies `agy --version` (broken binary is moved aside and reinstalled) and the Claude repair guard re-checks `cli.js` size on every login (old marker blocked repair after a later bad upgrade; failed repairs retry at most every 6h). Settings gained environment storage size + cache clear (apt/npm/`~/.cache` only; tools, chats, settings untouched).
 - **Stubbed / Simplified for Milestone 1**:
   - `TerminalActivity` renders a scrolling ANSI-stripped console over PTY (does not include a full VT100 grid/canvas emulator for full-screen TUIs like `vim` or `htop`).
   - Only `arm64-v8a` Termux bootstrap (`bootstrap-aarch64.zip`) is bundled; `x86_64` ABI is listed in NDK filters for emulator builds, though running the Linux userland requires an `arm64-v8a` device (or swapping the asset for `bootstrap-x86_64.zip`).
