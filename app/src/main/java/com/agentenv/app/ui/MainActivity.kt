@@ -20,6 +20,7 @@ import com.agentenv.app.chat.ChatAgentBridge
 import com.agentenv.app.chat.ChatMessage
 import com.agentenv.app.config.AgentBackend
 import com.agentenv.app.env.SetupPhase
+import com.agentenv.app.env.SetupService
 import com.agentenv.app.env.SetupState
 
 class MainActivity : Activity() {
@@ -52,6 +53,13 @@ class MainActivity : Activity() {
 
         app.setupManager.addListener(setupListener)
         app.setupManager.ensureReadyAsync()
+        // Android 13+: without this the keepalive notification stays hidden.
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 7)
+        }
     }
 
     override fun onResume() {
@@ -328,6 +336,8 @@ class MainActivity : Activity() {
         addBubbleView(agentMsg)
         setStreamingUi(true)
         scrollToBottom()
+        // Keep the app alive through a long agent turn (paired release in onDone).
+        SetupService.acquire(this, "Agent is working")
 
         bridge.send(
             prompt = text,
@@ -352,6 +362,7 @@ class MainActivity : Activity() {
                     bubbleViews[agentMsg.id]?.text = display
                     activeBubbleId = null
                     setStreamingUi(false)
+                    SetupService.release(this@MainActivity)
                     scrollToBottom()
                 }
             },

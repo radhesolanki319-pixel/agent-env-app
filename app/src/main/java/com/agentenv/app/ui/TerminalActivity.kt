@@ -134,6 +134,7 @@ class TerminalActivity : Activity() {
         quickBar.addView(makeChip("Ctrl+C") { sendCtrlC() })
         quickBar.addView(makeChip("Tab") { sendRaw("\t") }, spacedLp())
         quickBar.addView(makeChip("Health") { sendLine("which bash node npm claude agy dpkg; claude --version 2>&1; agy --version 2>&1") }, spacedLp())
+        quickBar.addView(makeChip("Crash Log") { sendLine("cat \"\$HOME/.agentenv/logs/last-crash.txt\" 2>/dev/null || echo no-crash-recorded") }, spacedLp())
         quickBar.addView(makeChip("Setup Log") { sendLine("tail -n 40 \"\$HOME/.agentenv/logs/setup.log\"") }, spacedLp())
         root.addView(quickBar)
 

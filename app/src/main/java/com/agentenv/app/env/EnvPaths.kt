@@ -21,6 +21,7 @@ class EnvPaths(context: Context) {
     val bootstrapMarker: File = File(prefixDir, ".bootstrap-ready")
     val setupDoneMarker: File = File(agentEnvDir, ".setup-v1-done")
     val setupLogFile: File = File(logDir, "setup.log")
+    val crashLogFile: File = File(logDir, "last-crash.txt")
 
     // On Android 10+ (API 29+) with targetSdk 29+, SELinux blocks direct execve()
     // of binaries in writable app-private directories. Invoking via /system/bin/linker64
