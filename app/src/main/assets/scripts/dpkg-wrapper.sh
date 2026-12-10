@@ -99,7 +99,9 @@ for a in "$@"; do
                                 chmod 755 "$root/DEBIAN/$s" 2>/dev/null || true
                             fi
                         done
-                        grep -rl 'com\.termux' "$root" 2>/dev/null | while IFS= read -r f; do
+                        # -I: text files only. sed on an ELF binary with a longer
+                        # package name shifts offsets and corrupts it.
+                        grep -rIl 'com\.termux' "$root" 2>/dev/null | while IFS= read -r f; do
                             sed -i 's|com\.termux|__APP_PKG__|g' "$f" 2>/dev/null || true
                         done
                         find "$root" -type l 2>/dev/null | while IFS= read -r l; do

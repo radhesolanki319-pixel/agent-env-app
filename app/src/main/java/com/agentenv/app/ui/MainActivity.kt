@@ -211,6 +211,25 @@ class MainActivity : Activity() {
             maxLines = 5
             minHeight = dp(42)
         }
+        // Attach a phone file: copied into ~/projects/attachments/ inside the
+        // Linux home so Claude Code / agy can actually read it; the path is
+        // added to the message text (no raw terminal junk in chat).
+        val attachBtn = Button(this).apply {
+            text = "+"
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            background = UiTheme.roundedBox(this@MainActivity, UiTheme.SURFACE_ALT, 18, UiTheme.BORDER)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            contentDescription = "Attach file"
+            setOnClickListener { pickAttachment() }
+        }
+        composer.addView(
+            attachBtn,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(42)).apply {
+                marginEnd = dp(8)
+            },
+        )
         composer.addView(inputField, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
         sendButton = Button(this).apply {
@@ -488,5 +507,94 @@ class MainActivity : Activity() {
         scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
     }
 
+    private fun pickAttachment() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        runCatching { startActivityForResult(intent, REQ_ATTACH) }
+            .onFailure {
+                android.widget.Toast.makeText(
+                    this, "File picker nahi khula", android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_ATTACH || resultCode != RESULT_OK) return
+        val uri = data?.data ?: return
+        kotlin.concurrent.thread(isDaemon = true) {
+            val result = runCatching {
+                var displayName = "attachment"
+                var sizeBytes = -1L
+                contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                    if (cursor.moveToFirst()) {
+                        if (idx >= 0) {
+                            cursor.getString(idx)?.takeIf { it.isNotBlank() }
+                                ?.let { displayName = it }
+                        }
+                        if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                            sizeBytes = cursor.getLong(sizeIdx)
+                        }
+                    }
+                }
+                // Cap: a huge video would fill app storage and the agent
+                // cannot read it anyway.
+                if (sizeBytes > 25L * 1024 * 1024) {
+                    error("File bahut badi hai (25 MB se zyada) — chhoti file bhejo")
+                }
+                // Safe filename: no path separators or shell surprises.
+                val safe = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    .trim('.', '_').ifBlank { "attachment" }
+                val dir = java.io.File(app.paths.homeDir, "projects/attachments").apply { mkdirs() }
+                var target = java.io.File(dir, safe)
+                var n = 1
+                while (target.exists()) {
+                    val dot = safe.lastIndexOf('.')
+                    val renamed = if (dot > 0) {
+                        safe.substring(0, dot) + "-$n" + safe.substring(dot)
+                    } else {
+                        "$safe-$n"
+                    }
+                    target = java.io.File(dir, renamed)
+                    n++
+                }
+                val input = contentResolver.openInputStream(uri)
+                    ?: error("File nahi khuli")
+                try {
+                    input.use { src -> target.outputStream().use { src.copyTo(it) } }
+                } catch (e: Exception) {
+                    target.delete() // never leave a partial attachment behind
+                    throw e
+                }
+                target.name
+            }
+            runOnUiThread {
+                result.onSuccess { name ->
+                    // Relative path: agent cwd is the Linux home, and not
+                    // every tool expands a literal ~.
+                    val note = "[Attached file: projects/attachments/$name — please read it]"
+                    val existing = inputField.text.toString().trim()
+                    inputField.setText(if (existing.isEmpty()) note else "$existing\n$note")
+                    inputField.setSelection(inputField.text.length)
+                    android.widget.Toast.makeText(
+                        this, "File lag gayi: $name", android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                }.onFailure { e ->
+                    android.widget.Toast.makeText(
+                        this, "Attach fail: ${e.message}", android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
+
     private fun dp(v: Int): Int = UiTheme.dp(this, v)
+
+    companion object {
+        private const val REQ_ATTACH = 51
+    }
 }

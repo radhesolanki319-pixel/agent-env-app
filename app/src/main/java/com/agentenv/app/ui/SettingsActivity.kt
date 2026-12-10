@@ -50,6 +50,7 @@ class SettingsActivity : Activity() {
     private lateinit var keyToggleBtn: TextView
     private lateinit var healthOutput: TextView
     private lateinit var batteryBtn: Button
+    private lateinit var storageAccessBtn: Button
 
     private var keyVisible = false
     private var spinnerInitialized = false
@@ -214,6 +215,35 @@ class SettingsActivity : Activity() {
             }
         }
         form.addView(agyLoginBtn, buttonLp())
+
+        val aptBtn = Button(this).apply {
+            text = "Update Linux Packages (apt update + upgrade)"
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
+            setOnClickListener {
+                // Runs visibly in Terminal; dpkg wrapper + Claude repair
+                // guards restore themselves after package upgrades.
+                val intent = Intent(this@SettingsActivity, TerminalActivity::class.java)
+                intent.putExtra(
+                    "run_command",
+                    "DEBIAN_FRONTEND=noninteractive apt update && " +
+                        "DEBIAN_FRONTEND=noninteractive apt upgrade -y " +
+                        "-o Dpkg::Options::=--force-confold",
+                )
+                startActivity(intent)
+            }
+        }
+        form.addView(aptBtn, buttonLp())
+
+        storageAccessBtn = Button(this).apply {
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
+            setOnClickListener { requestStorageAccess() }
+        }
+        form.addView(storageAccessBtn, buttonLp())
+        refreshStorageAccessButton()
 
         val checkBtn = Button(this).apply {
             text = "Inspect Environment Health"
@@ -411,6 +441,9 @@ class SettingsActivity : Activity() {
         healthOutput.text = "Measuring storage..."
         thread(isDaemon = true) {
             fun dirSize(f: File): Long {
+                // Never follow symlinks: ~/storage points at the whole
+                // phone storage and would inflate/loop the measurement.
+                if (Files.isSymbolicLink(f.toPath())) return 0L
                 if (!f.exists()) return 0L
                 if (f.isFile) return f.length()
                 return f.listFiles()?.sumOf { dirSize(it) } ?: 0L
@@ -450,6 +483,82 @@ class SettingsActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (::batteryBtn.isInitialized) refreshBatteryButton()
+        if (::storageAccessBtn.isInitialized) refreshStorageAccessButton()
+    }
+
+    // Phone files inside Linux, Termux-style: ~/storage/shared etc. are
+    // symlinks to /storage/emulated/0. Android 11+ needs the user's
+    // All-files-access grant; older Android uses the legacy permission.
+    private fun hasStorageAccess(): Boolean =
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.os.Environment.isExternalStorageManager()
+        } else {
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+        }
+
+    private fun refreshStorageAccessButton() {
+        if (hasStorageAccess()) {
+            ensureStorageSymlinks()
+            storageAccessBtn.text = "Phone Files: ~/storage ready ✓ (shared, downloads, dcim…)"
+        } else {
+            storageAccessBtn.text = "Phone Files Access do (~/storage — downloads, photos)"
+        }
+    }
+
+    private fun requestStorageAccess() {
+        if (hasStorageAccess()) {
+            ensureStorageSymlinks()
+            Toast.makeText(this, "~/storage ready hai", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            val direct = Intent(
+                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                Uri.parse("package:$packageName"),
+            )
+            runCatching { startActivity(direct) }.onFailure {
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }.onFailure {
+                    Toast.makeText(
+                        this, "System Settings me AgentEnv ko All files access do",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        } else {
+            requestPermissions(
+                arrayOf(
+                    android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ),
+                REQ_STORAGE,
+            )
+        }
+    }
+
+    private fun ensureStorageSymlinks() {
+        runCatching {
+            val sharedRoot = android.os.Environment.getExternalStorageDirectory()
+            val storageDir = File(app.paths.homeDir, "storage").apply { mkdirs() }
+            val links = mapOf(
+                "shared" to sharedRoot,
+                "downloads" to File(sharedRoot, "Download"),
+                "dcim" to File(sharedRoot, "DCIM"),
+                "pictures" to File(sharedRoot, "Pictures"),
+                "music" to File(sharedRoot, "Music"),
+                "movies" to File(sharedRoot, "Movies"),
+                "documents" to File(sharedRoot, "Documents"),
+            )
+            for ((name, target) in links) {
+                if (!target.exists()) continue
+                val link = File(storageDir, name)
+                if (Files.isSymbolicLink(link.toPath())) continue
+                if (link.exists()) continue // never clobber a real user folder
+                android.system.Os.symlink(target.absolutePath, link.absolutePath)
+            }
+        }
     }
 
     // OriginOS/Android battery savers can kill long agent turns. Asking for
@@ -496,7 +605,9 @@ class SettingsActivity : Activity() {
     // Paths never backed up / never restored over: the API key lives in
     // provider.env and ~/.claude/settings.json, caches are regenerable.
     private fun isExcluded(rel: String): Boolean =
-        rel == ".agentenv/provider.env" ||
+        // ~/storage symlinks to the whole phone storage — never back it up.
+        rel == "storage" || rel.startsWith("storage/") ||
+            rel == ".agentenv/provider.env" ||
             rel == ".claude/settings.json" ||
             rel == ".cache" || rel.startsWith(".cache/") ||
             rel == ".npm/_cacache" || rel.startsWith(".npm/_cacache/") ||
@@ -572,6 +683,7 @@ class SettingsActivity : Activity() {
     companion object {
         private const val REQ_BACKUP = 41
         private const val REQ_RESTORE = 42
+        private const val REQ_STORAGE = 43
     }
 
     private fun makeLabel(textValue: String): TextView = TextView(this).apply {
