@@ -4,7 +4,9 @@ import android.app.Activity
 import android.content.Intent
 import android.graphics.Typeface
 import android.os.Bundle
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -39,6 +41,7 @@ class MainActivity : Activity() {
 
     private val bubbleViews = HashMap<String, TextView>()
     private var activeBubbleId: String? = null
+    private var isResumedFlag = false
 
     private val setupListener: (SetupState) -> Unit = { state ->
         updateSetupBanner(state)
@@ -50,6 +53,7 @@ class MainActivity : Activity() {
         bridge = ChatAgentBridge(app.paths)
 
         setContentView(buildRootView())
+        restoreDraft()
         renderSavedMessages()
 
         app.setupManager.addListener(setupListener)
@@ -65,8 +69,75 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        isResumedFlag = true
+        // The answer is on screen now; the "jawab taiyaar" alert is moot.
+        runCatching {
+            getSystemService(android.app.NotificationManager::class.java).cancel(DONE_NOTIF_ID)
+        }
         refreshHeaderState()
         updateSetupBanner(app.setupManager.currentState)
+    }
+
+    override fun onPause() {
+        isResumedFlag = false
+        super.onPause()
+    }
+
+    // Unsent message text survives app kill / rotation / setup detours:
+    // saved on every keystroke (tiny), restored on launch, cleared on send
+    // (sending empties the field, which the watcher persists as empty).
+    private fun restoreDraft() {
+        val prefs = getSharedPreferences(UI_PREFS, MODE_PRIVATE)
+        val draft = prefs.getString(KEY_DRAFT, "").orEmpty()
+        if (draft.isNotEmpty()) {
+            inputField.setText(draft)
+            inputField.setSelection(inputField.text.length)
+        }
+        inputField.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+            override fun onTextChanged(c: CharSequence?, a: Int, b: Int, d: Int) {}
+            override fun afterTextChanged(e: Editable?) {
+                prefs.edit().putString(KEY_DRAFT, e?.toString().orEmpty()).apply()
+            }
+        })
+    }
+
+    // Long turns often finish while the user is in another app; without
+    // this there is no signal the answer arrived (keepalive notif only
+    // says work is running). Only fires when chat is not on screen.
+    private fun notifyTurnDone(agentLabel: String, display: String, isError: Boolean) {
+        if (isResumedFlag) return
+        runCatching {
+            val manager = getSystemService(android.app.NotificationManager::class.java)
+            if (manager.getNotificationChannel(DONE_CHANNEL_ID) == null) {
+                manager.createNotificationChannel(
+                    android.app.NotificationChannel(
+                        DONE_CHANNEL_ID, "Agent jawab",
+                        android.app.NotificationManager.IMPORTANCE_DEFAULT,
+                    )
+                )
+            }
+            val open = android.app.PendingIntent.getActivity(
+                this, 0,
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT or
+                    android.app.PendingIntent.FLAG_IMMUTABLE,
+            )
+            val snippet = display.replace(Regex("\\s+"), " ").trim().take(300)
+            val notif = android.app.Notification.Builder(this, DONE_CHANNEL_ID)
+                .setContentTitle(
+                    if (isError) "$agentLabel — kuch gadbad hui"
+                    else "$agentLabel — jawab taiyaar hai"
+                )
+                .setContentText(snippet)
+                .setStyle(android.app.Notification.BigTextStyle().bigText(snippet))
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentIntent(open)
+                .setAutoCancel(true)
+                .build()
+            manager.notify(DONE_NOTIF_ID, notif)
+        }
     }
 
     override fun onDestroy() {
@@ -434,6 +505,7 @@ class MainActivity : Activity() {
                     activeBubbleId = null
                     setStreamingUi(false)
                     SetupService.release(this@MainActivity)
+                    notifyTurnDone(cfg.agent.displayName, display, error != null)
                     scrollToBottom()
                 }
             },
@@ -596,5 +668,9 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_ATTACH = 51
+        private const val UI_PREFS = "agentenv_ui"
+        private const val KEY_DRAFT = "chat_draft"
+        private const val DONE_CHANNEL_ID = "agent_done"
+        private const val DONE_NOTIF_ID = 1002
     }
 }

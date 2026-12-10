@@ -303,6 +303,15 @@ class SettingsActivity : Activity() {
         }
         form.addView(restoreBtn, buttonLp())
 
+        val exportChatBtn = Button(this).apply {
+            text = "Export Chat (share as text)"
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
+            setOnClickListener { exportChat() }
+        }
+        form.addView(exportChatBtn, buttonLp())
+
         updateBtn = Button(this).apply {
             text = "Check for App Update"
             isAllCaps = false
@@ -332,6 +341,34 @@ class SettingsActivity : Activity() {
         scroll.addView(form)
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         return root
+    }
+
+    // Share the visible conversation as plain text (WhatsApp/Drive/notes).
+    // Only chat bubbles -- provider, model and API key are never included.
+    private fun exportChat() {
+        val items = app.chatStore.list().filter { it.text.isNotBlank() }
+        if (items.isEmpty()) {
+            Toast.makeText(this, "Chat khaali hai — export karne ko kuch nahi", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val text = buildString {
+            appendLine("AgentEnv chat export")
+            appendLine()
+            for (m in items) {
+                appendLine(if (m.isUser) "Main:" else "${m.agentLabel.ifBlank { "Agent" }}:")
+                appendLine(m.text.trim())
+                appendLine()
+            }
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "AgentEnv chat")
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        runCatching { startActivity(Intent.createChooser(intent, "Chat share karo")) }
+            .onFailure {
+                Toast.makeText(this, "Share nahi khula: ${it.message}", Toast.LENGTH_LONG).show()
+            }
     }
 
     private fun populateFromSettings() {
