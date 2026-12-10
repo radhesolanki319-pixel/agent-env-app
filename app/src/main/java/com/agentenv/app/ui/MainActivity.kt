@@ -35,6 +35,7 @@ class MainActivity : Activity() {
     private lateinit var messageList: LinearLayout
     private lateinit var inputField: EditText
     private lateinit var sendButton: Button
+    private lateinit var statusLine: TextView
 
     private val bubbleViews = HashMap<String, TextView>()
     private var activeBubbleId: String? = null
@@ -178,6 +179,15 @@ class MainActivity : Activity() {
         }
         scrollView.addView(messageList)
         root.addView(scrollView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Live tool-activity line (clean label only, never saved to chat)
+        statusLine = TextView(this).apply {
+            setTextColor(UiTheme.TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(dp(16), dp(4), dp(16), dp(4))
+            visibility = View.GONE
+        }
+        root.addView(statusLine)
 
         // Bottom composer bar
         root.addView(makeDivider())
@@ -379,8 +389,16 @@ class MainActivity : Activity() {
                 runOnUiThread {
                     if (activeBubbleId == agentMsg.id) {
                         app.chatStore.updateText(agentMsg.id, streamed, streaming = true)
-                        bubbleViews[agentMsg.id]?.text = streamed
+                        setBubbleText(bubbleViews[agentMsg.id], streamed, isUser = false)
                         scrollToBottom()
+                    }
+                }
+            },
+            onStatus = { status ->
+                runOnUiThread {
+                    if (activeBubbleId == agentMsg.id) {
+                        statusLine.text = "● $status"
+                        statusLine.visibility = View.VISIBLE
                     }
                 }
             },
@@ -392,7 +410,8 @@ class MainActivity : Activity() {
                         else -> finalText
                     }
                     app.chatStore.updateText(agentMsg.id, display, streaming = false)
-                    bubbleViews[agentMsg.id]?.text = display
+                    setBubbleText(bubbleViews[agentMsg.id], display, isUser = false)
+                    statusLine.visibility = View.GONE
                     activeBubbleId = null
                     setStreamingUi(false)
                     SetupService.release(this@MainActivity)
@@ -400,6 +419,10 @@ class MainActivity : Activity() {
                 }
             },
         )
+    }
+
+    private fun setBubbleText(view: TextView?, raw: String, isUser: Boolean) {
+        view?.text = if (isUser) raw else MarkdownLite.render(raw)
     }
 
     private fun setStreamingUi(streaming: Boolean) {
@@ -437,7 +460,7 @@ class MainActivity : Activity() {
         }
 
         val body = TextView(this).apply {
-            text = msg.text
+            text = if (msg.isUser) msg.text else MarkdownLite.render(msg.text)
             setTextColor(UiTheme.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTextIsSelectable(true)

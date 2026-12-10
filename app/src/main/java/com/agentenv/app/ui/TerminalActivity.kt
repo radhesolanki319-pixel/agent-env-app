@@ -44,6 +44,11 @@ class TerminalActivity : Activity() {
 
         setContentView(buildRootView())
         startShellSession()
+        // One-tap flows (e.g. Settings -> Antigravity Sign-in) pass a command
+        // to run as soon as the shell is up; user still does the login taps.
+        intent.getStringExtra("run_command")?.takeIf { it.isNotBlank() }?.let { cmd ->
+            window.decorView.postDelayed({ sendLine(cmd) }, 900)
+        }
     }
 
     override fun onDestroy() {

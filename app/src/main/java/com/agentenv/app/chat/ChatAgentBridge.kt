@@ -88,14 +88,15 @@ class ChatAgentBridge(
         prompt: String,
         config: UserConfig,
         onChunk: (String) -> Unit,
+        onStatus: (String) -> Unit = {},
         onDone: (finalText: String, error: String?) -> Unit,
     ) {
         stopRequested.set(false)
         executor.execute {
             try {
                 when (config.agent) {
-                    AgentBackend.CLAUDE -> runClaude(prompt, config, onChunk, onDone, allowResumeRetry = true)
-                    AgentBackend.AGY -> runAgy(prompt, config, onChunk, onDone, allowResumeRetry = true)
+                    AgentBackend.CLAUDE -> runClaude(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = true)
+                    AgentBackend.AGY -> runAgy(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = true)
                     AgentBackend.SHELL -> runShell(prompt, config, onChunk, onDone)
                 }
             } catch (t: Throwable) {
@@ -110,6 +111,7 @@ class ChatAgentBridge(
         prompt: String,
         config: UserConfig,
         onChunk: (String) -> Unit,
+        onStatus: (String) -> Unit,
         onDone: (String, String?) -> Unit,
         allowResumeRetry: Boolean,
     ) {
@@ -163,6 +165,12 @@ class ChatAgentBridge(
                     }
                     "stream_event" -> {
                         val ev = json.optJSONObject("event")
+                        if (ev?.optString("type") == "content_block_start") {
+                            val block = ev.optJSONObject("content_block")
+                            if (block?.optString("type") == "tool_use") {
+                                onStatus(friendlyTool(block.optString("name")))
+                            }
+                        }
                         val delta = ev?.optJSONObject("delta")
                         if (delta?.optString("type") == "text_delta") {
                             val chunk = OutputSanitizer.cleanChunk(delta.optString("text"))
@@ -178,6 +186,9 @@ class ChatAgentBridge(
                         if (content != null && accumulated.isEmpty()) {
                             for (i in 0 until content.length()) {
                                 val block = content.optJSONObject(i) ?: continue
+                                if (block.optString("type") == "tool_use") {
+                                    onStatus(friendlyTool(block.optString("name")))
+                                }
                                 if (block.optString("type") == "text") {
                                     val text = OutputSanitizer.cleanChunk(block.optString("text"))
                                     if (text.isNotEmpty()) {
@@ -213,7 +224,7 @@ class ChatAgentBridge(
         if (streamError != null) {
             if (allowResumeRetry && accumulated.isEmpty() && looksLikeStaleResume(streamError!!)) {
                 clearClaudeSession()
-                runClaude(prompt, config, onChunk, onDone, allowResumeRetry = false)
+                runClaude(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = false)
                 return
             }
             onDone(accumulated.toString().trim(), streamError)
@@ -226,7 +237,7 @@ class ChatAgentBridge(
             }
             if (allowResumeRetry && looksLikeStaleResume(diag)) {
                 clearClaudeSession()
-                runClaude(prompt, config, onChunk, onDone, allowResumeRetry = false)
+                runClaude(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = false)
                 return
             }
             onDone("", diag)
@@ -239,6 +250,7 @@ class ChatAgentBridge(
         prompt: String,
         config: UserConfig,
         onChunk: (String) -> Unit,
+        onStatus: (String) -> Unit,
         onDone: (String, String?) -> Unit,
         allowResumeRetry: Boolean,
     ) {
@@ -284,6 +296,15 @@ class ChatAgentBridge(
                     }
                     "step_update" -> {
                         val step = root.optJSONObject("step_update") ?: continue
+                        val stepType = step.optString("step_type")
+                        if (stepType.contains("tool", true) || stepType.contains("command", true)) {
+                            val toolName = step.optString("tool_name").ifBlank {
+                                step.optJSONObject("tool_info")?.optString("name").orEmpty()
+                            }
+                            if (toolName.isNotBlank() && step.optString("state") != "DONE") {
+                                onStatus(friendlyTool(toolName))
+                            }
+                        }
                         val delta = OutputSanitizer.cleanChunk(step.optString("text_delta"))
                         if (delta.isNotEmpty()) {
                             accumulated.append(delta)
@@ -324,10 +345,10 @@ class ChatAgentBridge(
         if (streamError != null) {
             if (allowResumeRetry && accumulated.isEmpty() && looksLikeStaleResume(streamError!!)) {
                 clearAgySession()
-                runAgy(prompt, config, onChunk, onDone, allowResumeRetry = false)
+                runAgy(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = false)
                 return
             }
-            onDone(accumulated.toString().trim(), streamError)
+            onDone(accumulated.toString().trim(), agyErrorText(streamError!!))
             return
         }
         val finalText = accumulated.toString().trim()
@@ -337,12 +358,41 @@ class ChatAgentBridge(
             }
             if (allowResumeRetry && looksLikeStaleResume(diag)) {
                 clearAgySession()
-                runAgy(prompt, config, onChunk, onDone, allowResumeRetry = false)
+                runAgy(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = false)
                 return
             }
-            onDone("", diag)
+            onDone("", agyErrorText(diag))
         } else {
             onDone(finalText.ifBlank { "(No output)" }, null)
+        }
+    }
+
+    // Antigravity needs a one-time Google sign-in (agy login) that only the
+    // user can do; turn a raw auth failure into that exact next step.
+    private fun agyErrorText(raw: String): String {
+        val t = raw.lowercase()
+        val authLike = listOf(
+            "sign in", "login", "log in", "unauthorized", "unauthenticated",
+            "credential", "oauth", "authentication",
+        ).any { it in t }
+        return if (authLike) {
+            "Antigravity sign-in needed. Settings me 'Antigravity Sign-in' dabao, " +
+                "browser me Google login pura karo, phir yahan dobara bhejo.\n\n($raw)"
+        } else raw
+    }
+
+    // Clean one-line activity label for the chat status line — never raw
+    // tool JSON or terminal text in chat (standing rule).
+    private fun friendlyTool(name: String): String {
+        val n = name.lowercase()
+        return when {
+            "read" in n || "view" in n || "cat" in n -> "File padh raha hai…"
+            "write" in n || "edit" in n || "create" in n -> "File likh raha hai…"
+            "bash" in n || "command" in n || "shell" in n || "exec" in n -> "Command chala raha hai…"
+            "grep" in n || "search" in n || "find" in n || "glob" in n -> "Khoj raha hai…"
+            "web" in n || "fetch" in n || "browser" in n -> "Web dekh raha hai…"
+            "task" in n || "agent" in n -> "Helper agent chala raha hai…"
+            else -> "Kaam kar raha hai…"
         }
     }
 

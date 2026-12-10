@@ -186,6 +186,19 @@ class SettingsActivity : Activity() {
         }
         form.addView(setupBtn, buttonLp())
 
+        val agyLoginBtn = Button(this).apply {
+            text = "Antigravity Sign-in (agy login — ek baar)"
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
+            setOnClickListener {
+                val intent = Intent(this@SettingsActivity, TerminalActivity::class.java)
+                intent.putExtra("run_command", "agy login")
+                startActivity(intent)
+            }
+        }
+        form.addView(agyLoginBtn, buttonLp())
+
         val checkBtn = Button(this).apply {
             text = "Inspect Environment Health"
             isAllCaps = false
