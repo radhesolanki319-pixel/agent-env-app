@@ -1,0 +1,326 @@
+package com.agentenv.app.chat
+
+import com.agentenv.app.config.AgentBackend
+import com.agentenv.app.config.UserConfig
+import com.agentenv.app.env.EnvPaths
+import com.agentenv.app.runtime.OutputSanitizer
+import com.agentenv.app.runtime.ShellRunner
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+class ChatAgentBridge(
+    private val paths: EnvPaths,
+) {
+    private val runner = ShellRunner(paths)
+    private val executor = Executors.newCachedThreadPool()
+
+    @Volatile
+    private var activeProcess: Process? = null
+
+    @Volatile
+    private var claudeSessionId: String? = null
+
+    @Volatile
+    private var agyConversationId: String? = null
+
+    private val stopRequested = AtomicBoolean(false)
+
+    fun isRunning(): Boolean = activeProcess?.isAlive == true
+
+    fun stop() {
+        stopRequested.set(true)
+        val p = activeProcess
+        if (p != null) {
+            executor.execute {
+                runCatching { p.destroy() }
+                runCatching {
+                    Thread.sleep(400)
+                    if (p.isAlive) p.destroyForcibly()
+                }
+            }
+        }
+    }
+
+    fun resetConversations() {
+        claudeSessionId = null
+        agyConversationId = null
+    }
+
+    fun send(
+        prompt: String,
+        config: UserConfig,
+        onChunk: (String) -> Unit,
+        onDone: (finalText: String, error: String?) -> Unit,
+    ) {
+        stopRequested.set(false)
+        executor.execute {
+            try {
+                when (config.agent) {
+                    AgentBackend.CLAUDE -> runClaude(prompt, config, onChunk, onDone)
+                    AgentBackend.AGY -> runAgy(prompt, config, onChunk, onDone)
+                    AgentBackend.SHELL -> runShell(prompt, config, onChunk, onDone)
+                }
+            } catch (t: Throwable) {
+                onDone("", t.message ?: "Unexpected error")
+            } finally {
+                activeProcess = null
+            }
+        }
+    }
+
+    private fun runClaude(
+        prompt: String,
+        config: UserConfig,
+        onChunk: (String) -> Unit,
+        onDone: (String, String?) -> Unit,
+    ) {
+        val cliJs = File(paths.prefixDir, "lib/node_modules/@anthropic-ai/claude-code/cli.js")
+        val claudeBin = File(paths.prefixDir, "bin/claude")
+        if (!cliJs.exists() && !claudeBin.exists()) {
+            onDone("", "Claude Code is not installed yet. Wait for setup to finish or check Terminal.")
+            return
+        }
+        if (config.apiKey.isBlank()) {
+            onDone("", "No API key configured. Open Settings to enter your API key.")
+            return
+        }
+
+        val model = config.model.ifBlank { "qwen3-235b" }
+        val resumeFlag = claudeSessionId?.let { " --resume ${q(it)}" } ?: ""
+        val claudeCmd = if (cliJs.exists()) {
+            "node ${q(cliJs.absolutePath)} -p ${q(prompt)} --output-format stream-json --include-partial-messages --verbose --model ${q(model)}$resumeFlag"
+        } else {
+            "claude -p ${q(prompt)} --output-format stream-json --include-partial-messages --verbose --model ${q(model)}$resumeFlag"
+        }
+
+        val spec = runner.buildBashCommandSpec(claudeCmd, config, paths.homeDir)
+        val process = runner.startProcess(spec)
+        activeProcess = process
+        runCatching { process.outputStream.close() }
+
+        val accumulated = StringBuilder()
+        val nonJsonDiagnostics = ArrayList<String>()
+        var streamError: String? = null
+
+        BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+            while (true) {
+                val rawLine = reader.readLine() ?: break
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                if (!line.startsWith("{")) {
+                    val clean = OutputSanitizer.cleanLine(line)
+                    if (clean.isNotEmpty()) {
+                        nonJsonDiagnostics.add(clean)
+                    }
+                    continue
+                }
+
+                val json = runCatching { JSONObject(line) }.getOrNull() ?: continue
+                val type = json.optString("type")
+                when (type) {
+                    "system" -> {
+                        val sid = json.optString("session_id")
+                        if (sid.isNotBlank()) claudeSessionId = sid
+                    }
+                    "stream_event" -> {
+                        val ev = json.optJSONObject("event")
+                        val delta = ev?.optJSONObject("delta")
+                        if (delta?.optString("type") == "text_delta") {
+                            val chunk = OutputSanitizer.cleanChunk(delta.optString("text"))
+                            if (chunk.isNotEmpty()) {
+                                accumulated.append(chunk)
+                                onChunk(accumulated.toString())
+                            }
+                        }
+                    }
+                    "assistant" -> {
+                        val msgObj = json.optJSONObject("message")
+                        val content = msgObj?.optJSONArray("content")
+                        if (content != null && accumulated.isEmpty()) {
+                            for (i in 0 until content.length()) {
+                                val block = content.optJSONObject(i) ?: continue
+                                if (block.optString("type") == "text") {
+                                    val text = OutputSanitizer.cleanChunk(block.optString("text"))
+                                    if (text.isNotEmpty()) {
+                                        accumulated.append(text)
+                                        onChunk(accumulated.toString())
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "result" -> {
+                        val sid = json.optString("session_id")
+                        if (sid.isNotBlank()) claudeSessionId = sid
+                        val isErr = json.optBoolean("is_error", false)
+                        val resText = OutputSanitizer.cleanChunk(json.optString("result"))
+                        if (isErr) {
+                            streamError = resText.ifBlank { "Claude Code returned an error." }
+                        } else if (resText.isNotBlank() && accumulated.isEmpty()) {
+                            accumulated.append(resText)
+                            onChunk(accumulated.toString())
+                        }
+                    }
+                }
+            }
+        }
+
+        val exitCode = process.waitFor()
+        if (stopRequested.get()) {
+            val partial = accumulated.toString().trim()
+            onDone(if (partial.isNotEmpty()) "$partial\n\n[Stopped]" else "[Stopped]", null)
+            return
+        }
+        if (streamError != null) {
+            onDone(accumulated.toString().trim(), streamError)
+            return
+        }
+        val finalText = accumulated.toString().trim()
+        if (exitCode != 0 && finalText.isEmpty()) {
+            val diag = nonJsonDiagnostics.takeLast(6).joinToString("\n").ifBlank {
+                "Claude Code exited with code $exitCode"
+            }
+            onDone("", diag)
+        } else {
+            onDone(finalText.ifBlank { "(No output)" }, null)
+        }
+    }
+
+    private fun runAgy(
+        prompt: String,
+        config: UserConfig,
+        onChunk: (String) -> Unit,
+        onDone: (String, String?) -> Unit,
+    ) {
+        val agyBin = File(paths.homeDir, ".local/bin/agy")
+        if (!agyBin.exists()) {
+            onDone("", "Antigravity CLI (agy) is not installed yet. Wait for setup or check Terminal.")
+            return
+        }
+
+        val resumeArg = agyConversationId?.let { " --resume ${q(it)}" } ?: ""
+        val cmd = "${q(agyBin.absolutePath)} --input-format stream-json --output-format stream-json --print-timeout 5m --dangerously-skip-permissions$resumeArg"
+        val spec = runner.buildBashCommandSpec(cmd, config, paths.homeDir)
+        val process = runner.startProcess(spec)
+        activeProcess = process
+
+        val requestLine = JSONObject()
+            .put("event", "user")
+            .put("message", JSONObject().put("content", prompt))
+            .toString() + "\n"
+        process.outputStream.write(requestLine.toByteArray(Charsets.UTF_8))
+        process.outputStream.flush()
+        process.outputStream.close()
+
+        val accumulated = StringBuilder()
+        val nonJsonDiagnostics = ArrayList<String>()
+        var streamError: String? = null
+
+        BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+            while (true) {
+                val rawLine = reader.readLine() ?: break
+                val line = rawLine.trim()
+                if (line.isEmpty()) continue
+                if (!line.startsWith("{")) {
+                    val clean = OutputSanitizer.cleanLine(line)
+                    if (clean.isNotEmpty()) nonJsonDiagnostics.add(clean)
+                    continue
+                }
+                val root = runCatching { JSONObject(line) }.getOrNull() ?: continue
+                when (root.optString("event")) {
+                    "init" -> {
+                        val cid = root.optString("conversation_id")
+                        if (cid.isNotBlank()) agyConversationId = cid
+                    }
+                    "step_update" -> {
+                        val step = root.optJSONObject("step_update") ?: continue
+                        val delta = OutputSanitizer.cleanChunk(step.optString("text_delta"))
+                        if (delta.isNotEmpty()) {
+                            accumulated.append(delta)
+                            onChunk(accumulated.toString())
+                        }
+                    }
+                    "result" -> {
+                        val result = root.optJSONObject("result") ?: root
+                        val cid = result.optString("conversation_id")
+                        if (cid.isNotBlank()) agyConversationId = cid
+                        val status = result.optString("status", "")
+                        if (status.equals("SUCCESS", ignoreCase = true)) {
+                            val resp = OutputSanitizer.cleanChunk(result.optString("response"))
+                            if (resp.isNotBlank() && accumulated.isEmpty()) {
+                                accumulated.append(resp)
+                                onChunk(accumulated.toString())
+                            }
+                            runCatching { process.destroy() }
+                            break
+                        } else {
+                            streamError = OutputSanitizer.cleanLine(
+                                result.optString("error").ifBlank { "Antigravity returned status: $status" }
+                            )
+                            runCatching { process.destroy() }
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        val exitCode = runCatching { process.waitFor() }.getOrDefault(-1)
+        if (stopRequested.get()) {
+            val partial = accumulated.toString().trim()
+            onDone(if (partial.isNotEmpty()) "$partial\n\n[Stopped]" else "[Stopped]", null)
+            return
+        }
+        if (streamError != null) {
+            onDone(accumulated.toString().trim(), streamError)
+            return
+        }
+        val finalText = accumulated.toString().trim()
+        if (finalText.isEmpty() && exitCode != 0) {
+            val diag = nonJsonDiagnostics.takeLast(6).joinToString("\n").ifBlank {
+                "Antigravity exited with code $exitCode"
+            }
+            onDone("", diag)
+        } else {
+            onDone(finalText.ifBlank { "(No output)" }, null)
+        }
+    }
+
+    private fun runShell(
+        command: String,
+        config: UserConfig,
+        onChunk: (String) -> Unit,
+        onDone: (String, String?) -> Unit,
+    ) {
+        val spec = runner.buildBashCommandSpec(command, config, paths.homeDir)
+        val process = runner.startProcess(spec)
+        activeProcess = process
+        runCatching { process.outputStream.close() }
+
+        val accumulated = StringBuilder()
+        BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
+            while (true) {
+                val rawLine = reader.readLine() ?: break
+                val clean = OutputSanitizer.cleanChunk(rawLine)
+                if (accumulated.isNotEmpty()) accumulated.append('\n')
+                accumulated.append(clean)
+                onChunk(accumulated.toString())
+            }
+        }
+        val code = process.waitFor()
+        val text = accumulated.toString().trim()
+        if (stopRequested.get()) {
+            onDone(if (text.isNotEmpty()) "$text\n\n[Stopped]" else "[Stopped]", null)
+        } else if (code != 0 && text.isEmpty()) {
+            onDone("", "Command exited with code $code")
+        } else {
+            onDone(text.ifBlank { "(exit $code)" }, null)
+        }
+    }
+
+    private fun q(s: String): String = "'" + s.replace("'", "'\\''") + "'"
+}

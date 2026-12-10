@@ -1,0 +1,414 @@
+package com.agentenv.app.ui
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Typeface
+import android.os.Bundle
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.PopupMenu
+import android.widget.ScrollView
+import android.widget.TextView
+import com.agentenv.app.AgentEnvApp
+import com.agentenv.app.chat.ChatAgentBridge
+import com.agentenv.app.chat.ChatMessage
+import com.agentenv.app.config.AgentBackend
+import com.agentenv.app.env.SetupPhase
+import com.agentenv.app.env.SetupState
+
+class MainActivity : Activity() {
+    private lateinit var app: AgentEnvApp
+    private lateinit var bridge: ChatAgentBridge
+
+    private lateinit var agentPill: TextView
+    private lateinit var statusBanner: LinearLayout
+    private lateinit var statusText: TextView
+    private lateinit var statusActionBtn: TextView
+    private lateinit var scrollView: ScrollView
+    private lateinit var messageList: LinearLayout
+    private lateinit var inputField: EditText
+    private lateinit var sendButton: Button
+
+    private val bubbleViews = HashMap<String, TextView>()
+    private var activeBubbleId: String? = null
+
+    private val setupListener: (SetupState) -> Unit = { state ->
+        updateSetupBanner(state)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        app = application as AgentEnvApp
+        bridge = ChatAgentBridge(app.paths)
+
+        setContentView(buildRootView())
+        renderSavedMessages()
+
+        app.setupManager.addListener(setupListener)
+        app.setupManager.ensureReadyAsync()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshHeaderState()
+        updateSetupBanner(app.setupManager.currentState)
+    }
+
+    override fun onDestroy() {
+        app.setupManager.removeListener(setupListener)
+        bridge.stop()
+        super.onDestroy()
+    }
+
+    private fun buildRootView(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(UiTheme.BG)
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+
+        // Top bar
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(UiTheme.SURFACE)
+            setPadding(dp(14), dp(12), dp(12), dp(12))
+        }
+
+        val title = TextView(this).apply {
+            text = "AgentEnv"
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTypeface(Typeface.DEFAULT_BOLD)
+        }
+        topBar.addView(title)
+
+        agentPill = TextView(this).apply {
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            background = UiTheme.roundedBox(this@MainActivity, UiTheme.SURFACE_ALT, 14, UiTheme.BORDER)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setOnClickListener { showAgentPicker(it) }
+        }
+        val pillLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(10) }
+        topBar.addView(agentPill, pillLp)
+
+        val spacer = View(this)
+        topBar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
+
+        val terminalBtn = makeHeaderAction("Terminal") {
+            startActivity(Intent(this, TerminalActivity::class.java))
+        }
+        topBar.addView(terminalBtn)
+
+        val settingsBtn = makeHeaderAction("Settings") {
+            startActivity(Intent(this, SettingsActivity::class.java))
+        }.apply {
+            (layoutParams as? LinearLayout.LayoutParams)?.marginStart = dp(8)
+        }
+        val settingsLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(8) }
+        topBar.addView(settingsBtn, settingsLp)
+
+        root.addView(topBar)
+        root.addView(makeDivider())
+
+        // Automatic first-run setup / key warning banner
+        statusBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(UiTheme.SURFACE_ALT)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            visibility = View.GONE
+        }
+        statusText = TextView(this).apply {
+            setTextColor(UiTheme.TEXT_SECONDARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        }
+        statusBanner.addView(statusText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        statusActionBtn = TextView(this).apply {
+            setTextColor(UiTheme.ACCENT)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(Typeface.DEFAULT_BOLD)
+            setPadding(dp(10), dp(4), dp(4), dp(4))
+        }
+        statusBanner.addView(statusActionBtn)
+        root.addView(statusBanner)
+
+        // Chat message area
+        scrollView = ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(UiTheme.BG)
+        }
+        messageList = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+        }
+        scrollView.addView(messageList)
+        root.addView(scrollView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // Bottom composer bar
+        root.addView(makeDivider())
+        val composer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            setBackgroundColor(UiTheme.SURFACE)
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+        }
+
+        inputField = EditText(this).apply {
+            hint = "Message"
+            setHintTextColor(UiTheme.TEXT_SECONDARY)
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            background = UiTheme.roundedBox(this@MainActivity, UiTheme.SURFACE_ALT, 18, UiTheme.BORDER)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            inputType = InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            maxLines = 5
+            minHeight = dp(42)
+        }
+        composer.addView(inputField, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        sendButton = Button(this).apply {
+            text = "Send"
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            background = UiTheme.roundedBox(this@MainActivity, UiTheme.USER_BUBBLE, 18)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            setOnClickListener { onSendOrStop() }
+        }
+        val sendLp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(42),
+        ).apply { marginStart = dp(8) }
+        composer.addView(sendButton, sendLp)
+
+        root.addView(composer)
+        refreshHeaderState()
+        return root
+    }
+
+    private fun makeHeaderAction(label: String, onClick: () -> Unit): TextView =
+        TextView(this).apply {
+            text = label
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            background = UiTheme.roundedBox(this@MainActivity, UiTheme.SURFACE_ALT, 10, UiTheme.BORDER)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setOnClickListener { onClick() }
+        }
+
+    private fun makeDivider(): View = View(this).apply {
+        setBackgroundColor(UiTheme.BORDER)
+        layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+    }
+
+    private fun refreshHeaderState() {
+        val cfg = app.settings.load()
+        agentPill.text = "${cfg.agent.displayName} ▾"
+    }
+
+    private fun showAgentPicker(anchor: View) {
+        val menu = PopupMenu(this, anchor)
+        AgentBackend.entries.forEachIndexed { idx, backend ->
+            menu.menu.add(0, idx, idx, backend.displayName)
+        }
+        menu.setOnMenuItemClickListener { item ->
+            val chosen = AgentBackend.entries[item.itemId]
+            app.settings.setSelectedAgent(chosen)
+            refreshHeaderState()
+            true
+        }
+        menu.show()
+    }
+
+    private fun updateSetupBanner(state: SetupState) {
+        val cfg = app.settings.load()
+        when (state.phase) {
+            SetupPhase.EXTRACTING, SetupPhase.INSTALLING_TOOLS -> {
+                statusBanner.visibility = View.VISIBLE
+                statusText.setTextColor(UiTheme.TEXT_PRIMARY)
+                statusText.text = state.message
+                statusActionBtn.text = "Logs"
+                statusActionBtn.visibility = View.VISIBLE
+                statusActionBtn.setOnClickListener {
+                    startActivity(Intent(this, TerminalActivity::class.java))
+                }
+            }
+            SetupPhase.FAILED -> {
+                statusBanner.visibility = View.VISIBLE
+                statusText.setTextColor(UiTheme.WARN)
+                statusText.text = state.message
+                statusActionBtn.text = "Retry"
+                statusActionBtn.visibility = View.VISIBLE
+                statusActionBtn.setOnClickListener {
+                    app.setupManager.ensureReadyAsync(forceToolSetup = true)
+                }
+            }
+            SetupPhase.READY -> {
+                if (cfg.apiKey.isBlank() && cfg.agent == AgentBackend.CLAUDE) {
+                    statusBanner.visibility = View.VISIBLE
+                    statusText.setTextColor(UiTheme.TEXT_SECONDARY)
+                    statusText.text = "Environment ready. Add your API key in Settings to chat."
+                    statusActionBtn.text = "Settings"
+                    statusActionBtn.visibility = View.VISIBLE
+                    statusActionBtn.setOnClickListener {
+                        startActivity(Intent(this, SettingsActivity::class.java))
+                    }
+                } else {
+                    statusBanner.visibility = View.GONE
+                }
+            }
+            SetupPhase.IDLE -> {
+                statusBanner.visibility = View.GONE
+            }
+        }
+    }
+
+    private fun renderSavedMessages() {
+        messageList.removeAllViews()
+        bubbleViews.clear()
+        val items = app.chatStore.list()
+        if (items.isEmpty()) {
+            addBubbleView(
+                ChatMessage(
+                    isUser = false,
+                    text = "Welcome to AgentEnv. Linux prefix and agent tools configure automatically on first launch. Open Terminal for raw shell access or Settings to enter your API key.",
+                    agentLabel = "AgentEnv",
+                )
+            )
+            return
+        }
+        for (m in items) {
+            addBubbleView(m)
+        }
+        scrollToBottom()
+    }
+
+    private fun onSendOrStop() {
+        if (bridge.isRunning()) {
+            bridge.stop()
+            return
+        }
+        val text = inputField.text.toString().trim()
+        if (text.isEmpty()) return
+        inputField.setText("")
+
+        val cfg = app.settings.load()
+        val userMsg = app.chatStore.add(ChatMessage(isUser = true, text = text))
+        addBubbleView(userMsg)
+
+        val agentMsg = app.chatStore.add(
+            ChatMessage(
+                isUser = false,
+                text = "Thinking...",
+                agentLabel = cfg.agent.displayName,
+                isStreaming = true,
+            )
+        )
+        activeBubbleId = agentMsg.id
+        addBubbleView(agentMsg)
+        setStreamingUi(true)
+        scrollToBottom()
+
+        bridge.send(
+            prompt = text,
+            config = cfg,
+            onChunk = { streamed ->
+                runOnUiThread {
+                    if (activeBubbleId == agentMsg.id) {
+                        app.chatStore.updateText(agentMsg.id, streamed, streaming = true)
+                        bubbleViews[agentMsg.id]?.text = streamed
+                        scrollToBottom()
+                    }
+                }
+            },
+            onDone = { finalText, error ->
+                runOnUiThread {
+                    val display = when {
+                        error != null && finalText.isNotEmpty() -> "$finalText\n\n[Error: $error]"
+                        error != null -> "Error: $error"
+                        else -> finalText
+                    }
+                    app.chatStore.updateText(agentMsg.id, display, streaming = false)
+                    bubbleViews[agentMsg.id]?.text = display
+                    activeBubbleId = null
+                    setStreamingUi(false)
+                    scrollToBottom()
+                }
+            },
+        )
+    }
+
+    private fun setStreamingUi(streaming: Boolean) {
+        if (streaming) {
+            sendButton.text = "Stop"
+            sendButton.background = UiTheme.roundedBox(this, UiTheme.DANGER, 18)
+        } else {
+            sendButton.text = "Send"
+            sendButton.background = UiTheme.roundedBox(this, UiTheme.USER_BUBBLE, 18)
+        }
+    }
+
+    private fun addBubbleView(msg: ChatMessage) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = if (msg.isUser) Gravity.END else Gravity.START
+            setPadding(0, dp(4), 0, dp(4))
+        }
+
+        val bubbleContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val fill = if (msg.isUser) UiTheme.USER_BUBBLE else UiTheme.AGENT_BUBBLE
+            background = UiTheme.roundedBox(this@MainActivity, fill, 16)
+            setPadding(dp(13), dp(9), dp(13), dp(9))
+        }
+
+        if (!msg.isUser && msg.agentLabel.isNotBlank()) {
+            val label = TextView(this).apply {
+                text = msg.agentLabel
+                setTextColor(UiTheme.TEXT_SECONDARY)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                setPadding(0, 0, 0, dp(2))
+            }
+            bubbleContainer.addView(label)
+        }
+
+        val body = TextView(this).apply {
+            text = msg.text
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTextIsSelectable(true)
+            maxWidth = (resources.displayMetrics.widthPixels * 0.80f).toInt()
+        }
+        bubbleContainer.addView(body)
+        bubbleViews[msg.id] = body
+
+        row.addView(bubbleContainer)
+        messageList.addView(row)
+    }
+
+    private fun scrollToBottom() {
+        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun dp(v: Int): Int = UiTheme.dp(this, v)
+}

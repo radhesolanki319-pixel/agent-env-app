@@ -1,0 +1,97 @@
+# AgentEnv (`com.agentenv.app`)
+
+Sideload-only Android app with an embedded Termux-style bionic Linux environment where **Claude Code** (pinned `2.1.112`) and **Antigravity CLI (`agy`)** run natively inside the app behind a clean Muse-style dark chat UI.
+
+---
+
+## Architecture
+
+1. **Home Screen = Muse-style Dark Chat (`MainActivity.kt`, `ChatAgentBridge.kt`, `ChatStore.kt`)**
+   - Dark theme (`#0D0F14` background, `#2563EB` blue user bubbles, `#1F2430` dark-grey agent bubbles, simple `Message` input + Send/Stop).
+   - Agent selector in the header (`Claude Code`, `Antigravity (agy)`, `Linux Shell`).
+   - Sends prompts to the chosen CLI inside the app's private Linux prefix:
+     - **Claude Code**: `node .../cli.js -p ... --output-format stream-json --include-partial-messages --verbose --model <model>` (with `--resume` session continuity).
+     - **Antigravity (`agy`)**: `agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions` (writes JSON user event to stdin, streams `step_update` `text_delta` / `result` events).
+     - **Linux Shell**: runs `bash -c` directly for quick diagnostics.
+   - `OutputSanitizer.kt` strips ANSI CSI/OSC/control sequences so only clean readable text appears in chat bubbles.
+
+2. **Bootstrap Handling & Package-Name Compatibility (`BootstrapInstaller.kt`, `dpkg-wrapper.sh`)**
+   - **Bundled vs Download Decision**: The official Termux `bootstrap-aarch64.zip` (`2025.03.28-r1+apt-android-7`, 29,388,903 bytes / ~28 MB, SHA-256 `c8d702b6f742935001c37cda81b8ac69504a95d5cf28f2899532dd8cd4b057eb`) is bundled directly in `app/src/main/assets/bootstrap-aarch64.zip` (`noCompress` in Gradle).
+     - Why bundled: ~28 MB keeps the APK ~32-35 MB total while guaranteeing reliable, fast offline extraction on slow mobile connections. A SHA-256-verified network fallback (`openBootstrapStream`) remains in `BootstrapInstaller.kt` if an asset-stripped build is ever used.
+   - **Extraction & Symlink/Path Rewriting**:
+     - Extracts to `files/usr.staging` with zip-slip checks, then atomically renames to `files/usr` (`$PREFIX`).
+     - Parses `SYMLINKS.txt` (`target<-linkPath` using Termux's `←` separator) and rewrites `/data/data/com.termux/files/usr/...` targets to relative `../` symlinks via `Os.symlink`.
+     - Rewrites `/data/data/com.termux/files/{usr,home}` in text scripts, `#!` shebangs, and `etc/apt/*` configs (skipping ELF binaries).
+     - Sets POSIX permissions (`0755` on `bin/*`, `libexec/*`, `lib/*.so*`, and `#!` scripts via `Os.chmod`).
+   - **Package-name `dpkg` wrapper**:
+     - Because `com.agentenv.app` (16 chars) differs in length from `com.termux` (10 chars), upstream `.deb` packages unpacking to `data/data/com.termux/...` would fail with permission denied.
+     - `BootstrapInstaller` moves stock `bin/dpkg` to `bin/dpkg-real`, installs `assets/scripts/dpkg-wrapper.sh` as `bin/dpkg`, writes `etc/apt/apt.conf` + `etc/apt/apt.conf.d/99-agentenv.conf`, and installs `etc/profile.d/97-agentenv-dpkg-guard.sh` to restore the wrapper if `dpkg` upgrades itself.
+
+3. **Android 15 W^X Exec Restrictions & `targetSdk 34` (`LinkerShimGenerator.kt`, `EnvPaths.kt`)**
+   - This project configures `minSdk = 26`, `targetSdk = 34`, `compileSdk = 34`.
+   - Starting at `targetSdk 29+` (including Android 15 with `targetSdk 34`), SELinux (`app_data_file`) denies direct `execve()` of binaries inside writable app-private directories (`/data/data/com.agentenv.app/files/usr/bin/*`).
+   - **Implemented Mitigation**:
+     - `EnvPaths.linkerPath()` detects Android 10+ (`Build.VERSION.SDK_INT >= Q`) and `ShellRunner` invokes `bash` through `/system/bin/linker64` (`/system/bin/linker64 $PREFIX/bin/bash ...`).
+     - `LinkerShimGenerator` generates `$PREFIX/etc/agentenv-shims.sh` (sourced via `BASH_ENV` and `~/.bashrc`) defining bash wrapper functions for every ELF and script in `$PREFIX/bin`, `$PREFIX/bin/applets`, and `$HOME/.local/bin` so shell commands invoke `/system/bin/linker64` while preserving `argv[0]`.
+     - `dpkg-wrapper.sh` also uses a `pick_linker` / `run_elf` helper so `dpkg-deb` and `dpkg-real` invoke via `/system/bin/linker64` if direct exec fails.
+   - **Note on `targetSdk 28` alternative**: Sideload-only apps like AntiGem/Jenna and Termux often set `targetSdk = 28` so Android disables the W^X `app_data_file` exec restriction completely (important if native C/C++ child binaries spawn other binaries via raw `execve()` without going through bash). See *Risks / Unknowns* below.
+
+4. **Process & Native PTY Layer (`app/src/main/cpp/pty.cpp`, `PtyBridge.kt`, `ShellRunner.kt`)**
+   - `libagentpty.so` (built with CMake, `-Wl,-z,max-page-size=16384` for Android 15 16 KB page sizes) opens `/dev/ptmx`, sets UTF-8 line discipline (`IUTF8`), calls `setsid()` + `TIOCSCTTY`, and spawns the shell with `TIOCSWINSZ` resize support and process-group signaling.
+   - `TerminalActivity.kt` falls back cleanly to `ProcessBuilder` pipes if `libagentpty.so` is unavailable.
+
+5. **Automatic First-Run Setup (`SetupManager.kt`, `assets/scripts/setup-env.sh`)**
+   - Starts automatically on first launch in `MainActivity.onCreate()` with zero manual steps.
+   - Phase A (offline): extracts bundled bootstrap, links symlinks, writes `apt.conf`, installs `dpkg` wrapper, generates `linker64` shims, syncs `provider.env`.
+   - Phase B (network, idempotent): runs `setup-env.sh` to install `nodejs`, `git`, `curl`, `openssl`, `ca-certificates`, **`@anthropic-ai/claude-code@2.1.112`** (verified `cli.js >= 1 MB` pure-JS bionic build + `profile.d` self-repair guard), and **`agy`** (Android `android_arm64` bionic build via SHA-512 verified manifest download), then regenerates shims.
+
+6. **Settings & Provider Config (`AppSettings.kt`, `SettingsActivity.kt`)**
+   - Defaults to FreeLLMAPI gateway `https://freellmapi-backup.onrender.com/v1` and model `qwen3-235b`, with **no hardcoded API key**.
+   - Provider preset, base URL, model, and API key are user-editable, stored locally in `SharedPreferences`, never reset by setup/relaunch, and synced to `~/.agentenv/provider.env` (`0600`) and `~/.claude/settings.json`.
+
+7. **Stable Signing (`app/debug.keystore`)**
+   - Fixed debug keystore generated at `app/debug.keystore` (alias `agentenvdebug`, SHA-256 `A2:90:77:2A:62:4D:B7:F2:3D:C6:98:4E:34:E3:08:49:7C:7C:D2:ED:0E:5F:9A:1B:E1:17:0E:58:E5:20:9A:86`) and wired into both `debug` and `release` `signingConfigs` in `app/build.gradle.kts` so updates install over the top without uninstalling.
+
+---
+
+## What Is Built vs. Stubbed / Deferred
+
+- **Built**:
+  - Complete Gradle KTS Android project skeleton (`gradlew`, `settings.gradle.kts`, `build.gradle.kts`, `app/build.gradle.kts`, `.github/workflows/build.yml`).
+  - Fixed `app/debug.keystore` wired to `signingConfigs.debug` and `release`.
+  - Bundled `bootstrap-aarch64.zip` in `app/src/main/assets/`.
+  - Native C++ JNI PTY library (`app/src/main/cpp/pty.cpp`, `CMakeLists.txt`).
+  - Bootstrap extractor, symlink/shebang/apt rewriter, `dpkg-wrapper.sh`, `LinkerShimGenerator`, `EnvPaths`, `SetupManager`, `setup-env.sh`.
+  - Chat UI (`MainActivity`), CLI streaming bridge (`ChatAgentBridge`), ANSI sanitizer (`OutputSanitizer`), persistent chat history (`ChatStore`), hidden `TerminalActivity`, and `SettingsActivity`.
+- **Stubbed / Simplified for Milestone 1**:
+  - `TerminalActivity` renders a scrolling ANSI-stripped console over PTY (does not include a full VT100 grid/canvas emulator for full-screen TUIs like `vim` or `htop`).
+  - Only `arm64-v8a` Termux bootstrap (`bootstrap-aarch64.zip`) is bundled; `x86_64` ABI is listed in NDK filters for emulator builds, though running the Linux userland requires an `arm64-v8a` device (or swapping the asset for `bootstrap-x86_64.zip`).
+  - No background Android `ForegroundService` wake-lock keepalive yet for multi-minute builds when the app is backgrounded.
+  - No `Hermes` installation/bridge yet (Milestone 1 focuses on Termux prefix + Node + Claude Code `2.1.112` + `agy`).
+
+---
+
+## How CI Builds the APK
+
+Local Gradle builds are disabled in this VM sandbox due to Gradle daemon/RAM limits. CI builds via `.github/workflows/build.yml`:
+
+1. Check out repository (ensure `app/src/main/assets/bootstrap-aarch64.zip` is present; SHA-256 `c8d702b6f742935001c37cda81b8ac69504a95d5cf28f2899532dd8cd4b057eb`).
+2. Install JDK 17 (`temurin`), Android SDK Platform 34, Build-Tools `34.0.0`, CMake `3.22.1`, and Android NDK (`26.3.11579264`).
+3. Run `./gradlew assembleDebug --no-daemon`.
+4. Verify signature with `apksigner verify --print-certs app/build/outputs/apk/debug/app-debug.apk`.
+
+---
+
+## Honest Risks & Unknowns Needing On-Device Proof
+
+1. **Subprocess `execve()` under `targetSdk 34` on Android 15**:
+   - Invoking `bash` via `/system/bin/linker64` and wrapping commands in `agentenv-shims.sh` allows shell-executed commands to run under `targetSdk 34`.
+   - **Risk**: When native ELF binaries (such as `apt`/`apt-get` calling `dpkg`, `node`/`claude` spawning `rg`/`git`/`sh`, or `agy` spawning subprocesses via C/Go `execve()` directly instead of through bash) try to execute binaries inside `files/usr/bin`, Android 15 SELinux with `targetSdk 34` can still deny `execve()` with `EACCES`.
+   - **Fallback options if hit on-device**: (a) change `targetSdk = 28` in `app/build.gradle.kts` (the proven sideload approach used by AntiGem/Jenna and Termux-fork apps), or (b) add an `LD_PRELOAD` `execve` shim compiled into `nativeLibraryDir` (`jniLibs`).
+2. **Gradle / C++ / Resource Build**:
+   - All `.kt` files were compile-verified locally with standalone `kotlinc 1.9.20` against `android-34/android.jar`, and shell scripts were syntax-checked with `bash -n`.
+   - Full Gradle APK linking, XML manifest/resource merging, and NDK `pty.cpp` compilation have **not** been executed locally (blocked by sandbox Gradle daemon/RAM limits) and require a CI or Android Studio build.
+3. **`agy` & `claude@2.1.112` Runtime Behavior**:
+   - `setup-env.sh` uses the official `android_arm64` manifest URL from `antigravity/install.sh` and `claude-code@2.1.112` pure-JS npm package; end-to-end streaming (`stream-json`) and `agy` interactive OAuth login on Android 15/OriginOS need on-device verification.
+4. **Hardcoded `com.termux` strings inside `apt` / `curl` / `openssl` ELFs**:
+   - `EnvPaths` overrides `APT_CONFIG`, `DPKG_ADMINDIR`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `OPENSSL_CONF`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_CONFIG_NOSYSTEM`, and `LD_LIBRARY_PATH`. Whether any auxiliary Termux binary in `bootstrap-aarch64.zip` ignores env vars and probes `/data/data/com.termux` must be verified on-device via `TerminalActivity` (`Health` button).
