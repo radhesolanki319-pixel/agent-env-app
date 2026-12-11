@@ -137,17 +137,32 @@ class ChatAgentBridge(
         onStatus: (String) -> Unit = {},
         onDone: (finalText: String, error: String?) -> Unit,
     ) {
+        // One turn at a time, enforced here (not only in the UI): a
+        // double-tap / retry race must not spawn overlapping CLIs.
+        if (!running.compareAndSet(false, true)) {
+            onDone("", "Ek jawab abhi chal raha hai — pehle use pura hone do ya Stop dabao.")
+            return
+        }
         stopRequested.set(false)
-        running.set(true)
+        // Release `running` BEFORE onDone so a retry tap inside/just
+        // after the done callback is not wrongly rejected as overlap;
+        // doneOnce also guarantees onDone fires exactly once.
+        val doneOnce = AtomicBoolean(false)
+        val finish: (String, String?) -> Unit = { text, err ->
+            if (doneOnce.compareAndSet(false, true)) {
+                running.set(false)
+                onDone(text, err)
+            }
+        }
         executor.execute {
             try {
                 when (config.agent) {
-                    AgentBackend.CLAUDE -> runClaude(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = true)
-                    AgentBackend.AGY -> runAgy(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = true)
-                    AgentBackend.SHELL -> runShell(prompt, config, onChunk, onDone)
+                    AgentBackend.CLAUDE -> runClaude(prompt, config, onChunk, onStatus, finish, allowResumeRetry = true)
+                    AgentBackend.AGY -> runAgy(prompt, config, onChunk, onStatus, finish, allowResumeRetry = true)
+                    AgentBackend.SHELL -> runShell(prompt, config, onChunk, finish)
                 }
             } catch (t: Throwable) {
-                onDone("", t.message ?: "Unexpected error")
+                finish("", t.message ?: "Unexpected error")
             } finally {
                 activeProcess = null
                 running.set(false)
@@ -202,7 +217,7 @@ class ChatAgentBridge(
                 if (!line.startsWith("{")) {
                     val clean = OutputSanitizer.cleanLine(line)
                     if (clean.isNotEmpty()) {
-                        nonJsonDiagnostics.add(clean)
+                        if (nonJsonDiagnostics.size < 50) nonJsonDiagnostics.add(clean)
                     }
                     continue
                 }
@@ -346,7 +361,7 @@ class ChatAgentBridge(
                 if (line.isEmpty()) continue
                 if (!line.startsWith("{")) {
                     val clean = OutputSanitizer.cleanLine(line)
-                    if (clean.isNotEmpty()) nonJsonDiagnostics.add(clean)
+                    if (clean.isNotEmpty()) if (nonJsonDiagnostics.size < 50) nonJsonDiagnostics.add(clean)
                     continue
                 }
                 val root = runCatching { JSONObject(line) }.getOrNull() ?: continue
@@ -472,19 +487,33 @@ class ChatAgentBridge(
         val spec = runner.buildBashCommandSpec(command, config, paths.homeDir)
         val process = runner.startProcess(spec)
         registerProcess(process)
+        val watchdog = Watchdog(process).also { it.start() }
         runCatching { process.outputStream.close() }
 
+        // Cap shell output: `yes` / `cat` of a huge file must not OOM
+        // the app or make every chunk copy megabytes. Keep reading
+        // (so the pipe never blocks the child) but stop storing.
+        val cap = 200_000
+        var truncated = false
         val accumulated = StringBuilder()
         BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
             while (true) {
                 val rawLine = runCatching { reader.readLine() }.getOrNull() ?: break
+                watchdog.touch()
+                if (accumulated.length >= cap) { truncated = true; continue }
                 val clean = OutputSanitizer.cleanChunk(rawLine)
                 if (accumulated.isNotEmpty()) accumulated.append('\n')
-                accumulated.append(clean)
+                accumulated.append(clean.take(cap - accumulated.length))
                 onChunk(accumulated.toString())
             }
         }
         val code = process.waitFor()
+        watchdog.finish()
+        if (watchdog.timedOut.get() && !stopRequested.get()) {
+            onDone(accumulated.toString().trim(), timeoutError)
+            return
+        }
+        if (truncated) accumulated.append("\n…(output bahut lamba tha, kaat diya)")
         val text = accumulated.toString().trim()
         if (stopRequested.get()) {
             onDone(if (text.isNotEmpty()) "$text\n\n[Stopped]" else "[Stopped]", null)

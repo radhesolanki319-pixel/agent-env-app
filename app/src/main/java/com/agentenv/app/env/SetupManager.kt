@@ -6,12 +6,15 @@ import android.os.StatFs
 import android.os.Looper
 import android.system.Os
 import com.agentenv.app.config.AppSettings
+import com.agentenv.app.runtime.ProcessTree
 import com.agentenv.app.runtime.ShellRunner
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 enum class SetupPhase {
     IDLE,
@@ -42,8 +45,9 @@ class SetupManager(
     var currentState: SetupState = SetupState()
         private set
 
-    @Volatile
-    private var running = false
+    // CAS-guarded: two near-simultaneous ensureReadyAsync calls (launch
+    // + Retry tap) must never run two setups over the same prefix.
+    private val running = AtomicBoolean(false)
 
     // Set when the user taps Retry while an automatic retry wait is in
     // progress, so the wait ends immediately instead of doing nothing.
@@ -63,13 +67,12 @@ class SetupManager(
         installer.isBootstrapped() && paths.setupDoneMarker.isFile
 
     fun ensureReadyAsync(forceToolSetup: Boolean = false) {
-        if (running) {
+        if (!running.compareAndSet(false, true)) {
             // A manual Retry tap during the automatic-retry wait should
             // skip the wait, not be silently ignored.
             wakeRetry = true
             return
         }
-        running = true
         wakeRetry = false
         SetupService.start(context)
         executor.execute {
@@ -116,7 +119,7 @@ class SetupManager(
                     waitOrWake(waitSec)
                 }
             } finally {
-                running = false
+                running.set(false)
                 SetupService.stop(context)
             }
         }
@@ -187,9 +190,29 @@ class SetupManager(
         )
         val process = runner.startProcess(spec)
         var sawOk = false
+        // Inactivity watchdog: apt/npm/curl normally print steadily.
+        // 15 min of total silence means a wedged network call — without
+        // this, setup hung forever, auto-retry never fired, and Retry
+        // taps did nothing (wakeRetry only ends the retry wait).
+        val lastLineAt = AtomicLong(System.currentTimeMillis())
+        val watchdogDone = AtomicBoolean(false)
+        Thread {
+            while (!watchdogDone.get() && process.isAlive) {
+                Thread.sleep(15_000)
+                if (!watchdogDone.get() && process.isAlive &&
+                    System.currentTimeMillis() - lastLineAt.get() > 15 * 60 * 1000L
+                ) {
+                    appendLog("Setup watchdog: 15 min silence, killing stuck setup")
+                    ProcessTree.killTree(process)
+                    break
+                }
+            }
+        }.apply { isDaemon = true }.start()
+        try {
         BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
             while (true) {
                 val line = reader.readLine() ?: break
+                lastLineAt.set(System.currentTimeMillis())
                 appendLog(line)
                 if (line.startsWith("STEP ")) {
                     updateState(SetupPhase.INSTALLING_TOOLS, line)
@@ -197,6 +220,9 @@ class SetupManager(
                     sawOk = true
                 }
             }
+        }
+        } finally {
+            watchdogDone.set(true)
         }
         val code = process.waitFor()
         return code == 0 && sawOk
