@@ -7,7 +7,7 @@
 set -u
 set -o pipefail
 
-TOTAL_STEPS=5
+TOTAL_STEPS=6
 STEP=0
 say()  { echo "STEP $STEP/$TOTAL_STEPS: $*"; }
 fail() { echo "AGENTENV_SETUP_FAIL step=$STEP reason=$1"; exit 1; }
@@ -39,17 +39,18 @@ fi
 # Step 2: Core packages via pkg / apt
 STEP=2; say "Installing Node.js, git, curl, and TLS certs"
 NEED_PKGS=0
-for tool in node npm git curl; do
+for tool in node npm git curl openssl; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         NEED_PKGS=1
         break
     fi
 done
+[ -f "$PREFIX/etc/tls/cert.pem" ] || NEED_PKGS=1
 
 if [ "$NEED_PKGS" -eq 1 ]; then
     if command -v pkg >/dev/null 2>&1; then
-        pkg update -y || apt-get update -y || fail "pkg-update-failed"
-        pkg install -y nodejs git curl openssl ca-certificates || fail "pkg-install-failed"
+        DEBIAN_FRONTEND=noninteractive pkg update -y || apt-get update -y || fail "pkg-update-failed"
+        DEBIAN_FRONTEND=noninteractive pkg install -y nodejs git curl openssl ca-certificates || fail "pkg-install-failed"
     elif command -v apt-get >/dev/null 2>&1; then
         apt-get update -y || fail "apt-update-failed"
         DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs git curl openssl ca-certificates || fail "apt-install-failed"
@@ -79,6 +80,7 @@ if [ "$CC_OK" -eq 0 ]; then
 fi
 
 CLI_JS="$PREFIX/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+[ -f "$CLI_JS" ] || fail "claude-cli-js-missing"
 if [ -f "$CLI_JS" ]; then
     CLI_SIZE="$(wc -c < "$CLI_JS" 2>/dev/null || echo 0)"
     if [ "$CLI_SIZE" -lt 1000000 ] 2>/dev/null; then
@@ -154,14 +156,14 @@ else
                 if [ "$actual_sha" = "$agy_sha512" ]; then
                     case "$agy_url" in
                         *.tar.gz*)
-                            tar -xzf "$payload" -C "$STAGING" antigravity && cp "$STAGING/antigravity" "$AGY_BIN"
+                            tar -xzf "$payload" -C "$STAGING" antigravity && cp "$STAGING/antigravity" "$AGY_BIN" || echo "WARN: agy payload extract failed"
                             ;;
                         *)
-                            cp "$payload" "$AGY_BIN"
+                            cp "$payload" "$AGY_BIN" || echo "WARN: agy payload copy failed"
                             ;;
                     esac
                     chmod 755 "$AGY_BIN" 2>/dev/null || true
-                    echo "agy installed via bionic manifest ($PLATFORM)"
+                    [ -x "$AGY_BIN" ] && echo "agy installed via bionic manifest ($PLATFORM)"
                 else
                     echo "WARN: agy checksum mismatch; skipping"
                 fi
@@ -170,14 +172,36 @@ else
         fi
     fi
 
+    if [ -f "$AGY_BIN" ] && ! "$AGY_BIN" --version >/dev/null 2>&1; then
+        echo "agy installed but not runnable; trying official installer fallback"
+        mv -f "$AGY_BIN" "$AGY_BIN.broken" 2>/dev/null || rm -f "$AGY_BIN"
+    fi
     if [ ! -f "$AGY_BIN" ]; then
         echo "Trying official agy installer fallback..."
         curl -fsSL "$AGY_SCRIPT_URL" | bash -s -- --dir "$LOCAL_BIN" || echo "WARN: agy install deferred (check network/auth later)"
     fi
 fi
 
-# Step 5: Verify provider config hook (user values never reset)
-STEP=5; say "Verifying provider configuration hook"
+# Step 5: Extra everyday tools (best-effort: agents lean on python/ssh/rg,
+# but a failure here must never block the core Claude/agy setup above).
+STEP=5; say "Installing extra tools (python, openssh, ripgrep)"
+EXTRA_PKGS=""
+command -v python3 >/dev/null 2>&1 || EXTRA_PKGS="$EXTRA_PKGS python"
+command -v ssh >/dev/null 2>&1 || EXTRA_PKGS="$EXTRA_PKGS openssh"
+command -v rg >/dev/null 2>&1 || EXTRA_PKGS="$EXTRA_PKGS ripgrep"
+if [ -n "$EXTRA_PKGS" ]; then
+    if command -v pkg >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive pkg install -y $EXTRA_PKGS || echo "WARN: extra tools install deferred ($EXTRA_PKGS); core setup unaffected"
+    elif command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y $EXTRA_PKGS || echo "WARN: extra tools install deferred ($EXTRA_PKGS); core setup unaffected"
+    fi
+else
+    echo "Extra tools already installed (python3, ssh, rg)"
+fi
+echo "python: $(python3 --version 2>&1 || echo missing), rg: $(rg --version 2>/dev/null | head -n1 || echo missing)"
+
+# Step 6: Verify provider config hook (user values never reset)
+STEP=6; say "Verifying provider configuration hook"
 if [ -f "$HOME/.agentenv/provider.env" ]; then
     . "$HOME/.agentenv/provider.env" 2>/dev/null || true
     echo "Provider env loaded (ANTHROPIC_BASE_URL=${ANTHROPIC_BASE_URL:-unset}, MODEL=${ANTHROPIC_MODEL:-unset})"

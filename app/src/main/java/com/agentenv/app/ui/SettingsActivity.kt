@@ -472,6 +472,9 @@ class SettingsActivity : Activity() {
             append("echo NODE=\$(node --version 2>&1 || echo missing); ")
             append("echo CLAUDE=\$(claude --version 2>&1 | head -n1 || echo missing); ")
             append("echo AGY=\$(agy --version 2>&1 | head -n1 || echo missing); ")
+            append("echo PYTHON=\$(python3 --version 2>&1 || echo missing); ")
+            append("echo SSH=\$(ssh -V 2>&1 | head -n1 || echo missing); ")
+            append("echo RG=\$(rg --version 2>/dev/null | head -n1 || echo missing); ")
             append("echo DPKG_WRAPPER=\$(head -n1 \"\$PREFIX/bin/dpkg\" 2>/dev/null || echo missing)")
         }
         return runCatching {
