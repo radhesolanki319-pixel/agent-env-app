@@ -46,6 +46,7 @@ data class UserConfig(
     val model: String,
     val apiKey: String,
     val permissionMode: PermissionMode = PermissionMode.ACCEPT_EDITS,
+    val voiceReply: Boolean = false,
 ) {
     // Claude Code expects ANTHROPIC_BASE_URL without the trailing /v1 suffix.
     fun anthropicRootUrl(): String {
@@ -78,6 +79,7 @@ class AppSettings(context: Context) {
             ?: ProviderPreset.FREELLMAPI.defaultModel
         val apiKey = prefs.getString(KEY_API_KEY, "") ?: ""
         val permissionMode = PermissionMode.fromId(prefs.getString(KEY_PERMISSION_MODE, null))
+        val voiceReply = prefs.getBoolean(KEY_VOICE_REPLY, false)
         return UserConfig(
             agent = agent,
             preset = preset,
@@ -85,6 +87,7 @@ class AppSettings(context: Context) {
             model = model,
             apiKey = apiKey,
             permissionMode = permissionMode,
+            voiceReply = voiceReply,
         )
     }
 
@@ -96,6 +99,7 @@ class AppSettings(context: Context) {
             .putString(KEY_MODEL, config.model.trim())
             .putString(KEY_API_KEY, config.apiKey.trim())
             .putString(KEY_PERMISSION_MODE, config.permissionMode.id)
+            .putBoolean(KEY_VOICE_REPLY, config.voiceReply)
             .apply()
     }
 
@@ -111,5 +115,6 @@ class AppSettings(context: Context) {
         private const val KEY_MODEL = "provider_model"
         private const val KEY_API_KEY = "provider_api_key"
         private const val KEY_PERMISSION_MODE = "permission_mode"
+        private const val KEY_VOICE_REPLY = "voice_reply"
     }
 }

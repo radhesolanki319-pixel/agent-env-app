@@ -51,6 +51,7 @@ class SettingsActivity : Activity() {
     private lateinit var healthOutput: TextView
     private lateinit var batteryBtn: Button
     private lateinit var storageAccessBtn: Button
+    private lateinit var voiceReplySwitch: android.widget.Switch
 
     private var keyVisible = false
     private var spinnerInitialized = false
@@ -130,6 +131,14 @@ class SettingsActivity : Activity() {
             )
         }
         form.addView(permissionSpinner, fieldLp())
+
+        voiceReplySwitch = android.widget.Switch(this).apply {
+            text = "Awaaz me jawab (voice reply — jawab bol kar sunaye)"
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(4), dp(10), dp(4), dp(10))
+        }
+        form.addView(voiceReplySwitch, fieldLp())
 
         form.addView(makeLabel("Provider Preset"))
         presetSpinner = Spinner(this).apply {
@@ -312,6 +321,15 @@ class SettingsActivity : Activity() {
         }
         form.addView(exportChatBtn, buttonLp())
 
+        val reportBtn = Button(this).apply {
+            text = "Phone Test Report Share Karo (setup/health/crash — key kabhi nahi)"
+            isAllCaps = false
+            setTextColor(UiTheme.TEXT_PRIMARY)
+            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
+            setOnClickListener { shareTestReport() }
+        }
+        form.addView(reportBtn, buttonLp())
+
         updateBtn = Button(this).apply {
             text = "Check for App Update"
             isAllCaps = false
@@ -379,6 +397,7 @@ class SettingsActivity : Activity() {
         baseUrlInput.setText(cfg.baseUrl)
         modelInput.setText(cfg.model)
         apiKeyInput.setText(cfg.apiKey)
+        voiceReplySwitch.isChecked = cfg.voiceReply
         spinnerInitialized = true
     }
 
@@ -401,6 +420,7 @@ class SettingsActivity : Activity() {
             baseUrl = baseUrlInput.text.toString().trim().ifBlank { ProviderPreset.FREELLMAPI.defaultBaseUrl },
             model = modelInput.text.toString().trim().ifBlank { ProviderPreset.FREELLMAPI.defaultModel },
             permissionMode = PermissionMode.entries[permissionSpinner.selectedItemPosition],
+            voiceReply = voiceReplySwitch.isChecked,
             apiKey = apiKeyInput.text.toString().trim(),
         )
         app.settings.save(cfg)
@@ -442,30 +462,86 @@ class SettingsActivity : Activity() {
         }
     }
 
+    private fun collectHealth(): String {
+        val cfg = app.settings.load()
+        val runner = ShellRunner(app.paths)
+        val cmd = buildString {
+            append("echo PREFIX=\$PREFIX; ")
+            append("echo LINKER=").append(app.paths.linkerPath() ?: "direct").append("; ")
+            append("echo BASH=\$(bash --version | head -n1); ")
+            append("echo NODE=\$(node --version 2>&1 || echo missing); ")
+            append("echo CLAUDE=\$(claude --version 2>&1 | head -n1 || echo missing); ")
+            append("echo AGY=\$(agy --version 2>&1 | head -n1 || echo missing); ")
+            append("echo DPKG_WRAPPER=\$(head -n1 \"\$PREFIX/bin/dpkg\" 2>/dev/null || echo missing)")
+        }
+        return runCatching {
+            val proc = runner.startProcess(runner.buildBashCommandSpec(cmd, cfg, app.paths.homeDir))
+            val out = proc.inputStream.bufferedReader().readText()
+            proc.waitFor()
+            OutputSanitizer.cleanChunk(out).trim()
+        }.getOrElse { "Health check failed: ${it.message}" }
+    }
+
     private fun runHealthCheck() {
         healthOutput.visibility = View.VISIBLE
         healthOutput.text = "Checking prefix and CLIs..."
-        val cfg = app.settings.load()
-        val runner = ShellRunner(app.paths)
         thread(isDaemon = true) {
-            val cmd = buildString {
-                append("echo PREFIX=\$PREFIX; ")
-                append("echo LINKER=").append(app.paths.linkerPath() ?: "direct").append("; ")
-                append("echo BASH=\$(bash --version | head -n1); ")
-                append("echo NODE=\$(node --version 2>&1 || echo missing); ")
-                append("echo CLAUDE=\$(claude --version 2>&1 | head -n1 || echo missing); ")
-                append("echo AGY=\$(agy --version 2>&1 | head -n1 || echo missing); ")
-                append("echo DPKG_WRAPPER=\$(head -n1 \"\$PREFIX/bin/dpkg\" 2>/dev/null || echo missing)")
-            }
-            val result = runCatching {
-                val proc = runner.startProcess(runner.buildBashCommandSpec(cmd, cfg, app.paths.homeDir))
-                val out = proc.inputStream.bufferedReader().readText()
-                proc.waitFor()
-                OutputSanitizer.cleanChunk(out)
-            }.getOrElse { "Health check failed: ${it.message}" }
+            val result = collectHealth()
+            runOnUiThread { healthOutput.text = result }
+        }
+    }
 
+    // One-tap evidence for phone testing: versions, setup phase, health,
+    // setup-log tail and last crash -- shareable as plain text. The API
+    // key is never included: only "key set: yes/no", and the whole text
+    // is scrubbed for the stored key value and common secret shapes
+    // before sharing (setup logs can echo URLs/errors).
+    private fun shareTestReport() {
+        healthOutput.visibility = View.VISIBLE
+        healthOutput.text = "Report ban rahi hai..."
+        thread(isDaemon = true) {
+            val cfg = app.settings.load()
+            val pkg = runCatching { packageManager.getPackageInfo(packageName, 0) }.getOrNull()
+            fun tail(file: File, lines: Int): String = runCatching {
+                if (!file.isFile) "(nahi hai)" else file.readLines().takeLast(lines).joinToString("\n")
+            }.getOrElse { "(padha nahi gaya: ${it.message})" }
+            val state = app.setupManager.currentState
+            var report = buildString {
+                appendLine("AgentEnv phone test report")
+                appendLine("app version: ${pkg?.versionName ?: "?"} (code ${pkg?.let { if (android.os.Build.VERSION.SDK_INT >= 28) it.longVersionCode else @Suppress("DEPRECATION") it.versionCode.toLong() } ?: "?"})")
+                appendLine("phone: ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})")
+                appendLine("setup phase: ${state.phase} — ${state.message}")
+                appendLine("agent: ${cfg.agent.displayName}, model: ${cfg.model}")
+                appendLine("provider: ${cfg.baseUrl}")
+                appendLine("api key set: ${if (cfg.apiKey.isBlank()) "no" else "yes"}")
+                appendLine("bootstrap ready: ${app.paths.bootstrapMarker.isFile}, tool setup done: ${app.paths.setupDoneMarker.isFile}")
+                appendLine()
+                appendLine("--- health ---")
+                appendLine(collectHealth())
+                appendLine()
+                appendLine("--- setup log (aakhri 80 line) ---")
+                appendLine(tail(app.paths.setupLogFile, 80))
+                appendLine()
+                appendLine("--- last crash ---")
+                appendLine(tail(app.paths.crashLogFile, 40))
+            }
+            if (cfg.apiKey.isNotBlank()) report = report.replace(cfg.apiKey, "[KEY CHHUPAYA]")
+            report = report
+                .replace(Regex("(?i)bearer\\s+\\S+"), "Bearer [CHHUPAYA]")
+                .replace(Regex("(?i)(api[_-]?key|authorization|token|password)([\"']?\\s*[:=]\\s*[\"']?)\\S+"), "$1$2[CHHUPAYA]")
+                .replace(Regex("sk-[A-Za-z0-9_-]{8,}"), "[KEY CHHUPAYA]")
+                .take(12000)
             runOnUiThread {
-                healthOutput.text = result.trim()
+                healthOutput.text = report
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, "AgentEnv phone test report")
+                    putExtra(Intent.EXTRA_TEXT, report)
+                }
+                runCatching { startActivity(Intent.createChooser(intent, "Report share karo")) }
+                    .onFailure {
+                        Toast.makeText(this@SettingsActivity, "Share nahi khula: ${it.message}", Toast.LENGTH_LONG).show()
+                    }
             }
         }
     }

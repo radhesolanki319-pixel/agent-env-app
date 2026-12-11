@@ -137,7 +137,14 @@ class SetupManager(
     private fun appendLog(line: String) {
         runCatching {
             paths.logDir.mkdirs()
-            paths.setupLogFile.appendText(line + "\n")
+            // Cap the setup log: apt/npm output over months of retries
+            // must not grow without bound. Keep the newest ~128 KB.
+            val log = paths.setupLogFile
+            if (log.isFile && log.length() > 512 * 1024) {
+                val tail = log.readBytes().let { it.copyOfRange((it.size - 128 * 1024).coerceAtLeast(0), it.size) }
+                log.writeBytes(tail)
+            }
+            log.appendText(line + "\n")
         }
         val updated = (currentState.logTail + line).takeLast(40)
         currentState = currentState.copy(logTail = updated)

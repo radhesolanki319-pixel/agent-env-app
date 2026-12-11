@@ -43,6 +43,10 @@ class MainActivity : Activity() {
     private var activeBubbleId: String? = null
     private var isResumedFlag = false
     private var retryPrompt: String? = null
+    private var tts: android.speech.tts.TextToSpeech? = null
+    private var ttsReady = false
+    private var pendingSpeech: String? = null
+    private var speechSuppressed = false
 
     private val setupListener: (SetupState) -> Unit = { state ->
         updateSetupBanner(state)
@@ -143,7 +147,10 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         app.setupManager.removeListener(setupListener)
+        speechSuppressed = true
         bridge.stop()
+        runCatching { tts?.stop(); tts?.shutdown() }
+        tts = null
         super.onDestroy()
     }
 
@@ -366,6 +373,7 @@ class MainActivity : Activity() {
             .setTitle("New chat?")
             .setMessage("Current chat history will be cleared and Claude / Antigravity will start a fresh session. Files and settings stay as they are.")
             .setPositiveButton("New chat") { _, _ ->
+                stopSpeech()
                 bridge.resetConversations()
                 app.chatStore.clear()
                 activeBubbleId = null
@@ -473,7 +481,11 @@ class MainActivity : Activity() {
     }
 
     private fun onSendOrStop() {
+        stopSpeech()
         if (bridge.isRunning()) {
+            // bridge.stop() still fires onDone with error==null; keep
+            // that stopped/partial text from being read aloud.
+            speechSuppressed = true
             bridge.stop()
             return
         }
@@ -484,6 +496,7 @@ class MainActivity : Activity() {
     }
 
     private fun sendPrompt(text: String, addUserBubble: Boolean) {
+        speechSuppressed = false
         val cfg = app.settings.load()
         if (addUserBubble) {
             val userMsg = app.chatStore.add(ChatMessage(isUser = true, text = text))
@@ -549,6 +562,11 @@ class MainActivity : Activity() {
                     setStreamingUi(false)
                     SetupService.release(this@MainActivity)
                     notifyTurnDone(cfg.agent.displayName, display, error != null)
+                    if (error == null && cfg.voiceReply && cfg.agent != AgentBackend.SHELL &&
+                        !speechSuppressed && !isDestroyed && !isFinishing
+                    ) {
+                        speakReply(finalText)
+                    }
                     scrollToBottom()
                 }
             },
@@ -633,7 +651,61 @@ class MainActivity : Activity() {
         scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
     }
 
+    // Voice reply (Settings toggle, default off): reads the finished
+    // agent answer aloud. Code fences/URLs/markdown are not read out,
+    // length is capped, and any send/stop/mic tap silences it at once.
+    private fun speakReply(raw: String) {
+        val cleaned = raw
+            .replace(Regex("(?s)```.*?```"), " code block. ")
+            .replace(Regex("https?://\\S+"), "link")
+            .replace(Regex("[#*_>`~|]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(1500)
+        if (cleaned.isBlank()) return
+        val engine = tts
+        if (engine == null) {
+            pendingSpeech = cleaned
+            tts = android.speech.tts.TextToSpeech(this) { status ->
+                ttsReady = status == android.speech.tts.TextToSpeech.SUCCESS
+                if (!ttsReady) {
+                    // Reset so the next reply retries init instead of
+                    // queueing speech forever on a dead engine.
+                    runCatching { tts?.shutdown() }
+                    tts = null
+                }
+                if (ttsReady) {
+                    val hi = java.util.Locale("hi", "IN")
+                    val r = tts?.setLanguage(hi)
+                    if (r == android.speech.tts.TextToSpeech.LANG_MISSING_DATA ||
+                        r == android.speech.tts.TextToSpeech.LANG_NOT_SUPPORTED
+                    ) {
+                        tts?.setLanguage(java.util.Locale("en", "IN"))
+                    }
+                    pendingSpeech?.let { speakNow(it) }
+                }
+                pendingSpeech = null
+            }
+        } else if (ttsReady) {
+            speakNow(cleaned)
+        } else {
+            pendingSpeech = cleaned
+        }
+    }
+
+    private fun speakNow(text: String) {
+        runCatching {
+            tts?.speak(text, android.speech.tts.TextToSpeech.QUEUE_FLUSH, null, "agentenv-reply")
+        }
+    }
+
+    private fun stopSpeech() {
+        pendingSpeech = null
+        runCatching { tts?.stop() }
+    }
+
     private fun startVoiceInput() {
+        stopSpeech()
         val intent = Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(
                 android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
