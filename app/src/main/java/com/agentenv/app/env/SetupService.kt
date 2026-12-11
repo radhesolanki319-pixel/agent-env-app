@@ -19,6 +19,13 @@ import android.os.IBinder
  */
 class SetupService : Service() {
 
+    // A foreground service alone does not keep the CPU awake with the
+    // screen off — a long agent turn / setup would stall until the user
+    // wakes the phone. Hold a partial wake lock for exactly the
+    // service's lifetime, with a hard cap so a leaked holder can never
+    // drain the battery forever.
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -28,7 +35,25 @@ class SetupService : Service() {
         } else {
             startForeground(NOTIF_ID, notification)
         }
+        if (wakeLock?.isHeld != true) {
+            runCatching {
+                val pm = getSystemService(android.os.PowerManager::class.java)
+                wakeLock = pm.newWakeLock(
+                    android.os.PowerManager.PARTIAL_WAKE_LOCK,
+                    "agentenv:keepalive",
+                ).apply {
+                    setReferenceCounted(false)
+                    acquire(2 * 60 * 60 * 1000L)
+                }
+            }
+        }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
+        wakeLock = null
+        super.onDestroy()
     }
 
     private fun buildNotification(reason: String?): Notification {

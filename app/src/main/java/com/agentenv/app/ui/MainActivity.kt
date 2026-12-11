@@ -48,6 +48,27 @@ class MainActivity : Activity() {
     private var pendingSpeech: String? = null
     private var speechSuppressed = false
 
+    // Live turn timer: a long agent turn must visibly tick so the user
+    // knows it is alive, not stuck (status text alone can sit unchanged
+    // for minutes during a big tool run).
+    private var turnStartedAt = 0L
+    private var lastStatusText = "Soch raha hai"
+    private val timerHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val timerRunnable = object : Runnable {
+        override fun run() {
+            if (turnStartedAt == 0L) return
+            renderStatusLine()
+            timerHandler.postDelayed(this, 1_000)
+        }
+    }
+
+    private fun renderStatusLine() {
+        val secs = ((System.currentTimeMillis() - turnStartedAt) / 1000).coerceAtLeast(0)
+        val clock = "%d:%02d".format(secs / 60, secs % 60)
+        statusLine.text = "● $lastStatusText · $clock"
+        statusLine.visibility = View.VISIBLE
+    }
+
     private val setupListener: (SetupState) -> Unit = { state ->
         updateSetupBanner(state)
     }
@@ -59,7 +80,18 @@ class MainActivity : Activity() {
 
         setContentView(buildRootView())
         restoreDraft()
+        // A turn that was streaming when the process died left a stuck
+        // bubble; heal it and offer one-tap resend of its prompt.
+        // Skipped if a turn is genuinely running in this process
+        // (activity recreated under a live turn).
+        val interruptedPrompt =
+            if (turnActiveInProcess) null else app.chatStore.recoverInterrupted()
         renderSavedMessages()
+        if (interruptedPrompt != null) {
+            retryPrompt = interruptedPrompt
+            statusLine.text = "Pichla jawab adhoora reh gaya — dobara bhejne ke liye yahan tap karo"
+            statusLine.visibility = View.VISIBLE
+        }
 
         app.setupManager.addListener(setupListener)
         app.setupManager.ensureReadyAsync()
@@ -146,6 +178,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        timerHandler.removeCallbacks(timerRunnable)
         app.setupManager.removeListener(setupListener)
         speechSuppressed = true
         bridge.stop()
@@ -514,6 +547,13 @@ class MainActivity : Activity() {
         activeBubbleId = agentMsg.id
         addBubbleView(agentMsg)
         setStreamingUi(true)
+        turnActiveInProcess = true
+        turnStartedAt = System.currentTimeMillis()
+        lastStatusText = "Soch raha hai"
+        retryPrompt = null
+        renderStatusLine()
+        timerHandler.removeCallbacks(timerRunnable)
+        timerHandler.postDelayed(timerRunnable, 1_000)
         scrollToBottom(force = true)
         // Keep the app alive through a long agent turn (paired release in onDone).
         SetupService.acquire(this, "Agent is working")
@@ -533,8 +573,8 @@ class MainActivity : Activity() {
             onStatus = { status ->
                 runOnUiThread {
                     if (activeBubbleId == agentMsg.id) {
-                        statusLine.text = "● $status"
-                        statusLine.visibility = View.VISIBLE
+                        lastStatusText = status
+                        renderStatusLine()
                     }
                 }
             },
@@ -559,6 +599,9 @@ class MainActivity : Activity() {
                         statusLine.visibility = View.GONE
                     }
                     activeBubbleId = null
+                    turnActiveInProcess = false
+                    turnStartedAt = 0L
+                    timerHandler.removeCallbacks(timerRunnable)
                     setStreamingUi(false)
                     SetupService.release(this@MainActivity)
                     notifyTurnDone(cfg.agent.displayName, display, error != null)
@@ -841,5 +884,10 @@ class MainActivity : Activity() {
         private const val KEY_DRAFT = "chat_draft"
         private const val DONE_CHANNEL_ID = "agent_done"
         private const val DONE_NOTIF_ID = 1002
+
+        // Process-wide: distinguishes "activity recreated under a live
+        // turn" from "process restarted after a killed turn".
+        @Volatile
+        private var turnActiveInProcess = false
     }
 }

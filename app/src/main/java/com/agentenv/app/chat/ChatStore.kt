@@ -43,10 +43,45 @@ class ChatStore(private val paths: EnvPaths) {
             val idx = messages.indexOfFirst { it.id == id }
             if (idx >= 0) {
                 messages[idx] = messages[idx].copy(text = newText, isStreaming = streaming)
-                if (!streaming) {
+                // Persist partial answers too (throttled): if the app is
+                // killed mid-turn, the half-written reply must survive
+                // instead of reverting to a stuck "Thinking..." bubble.
+                val now = System.currentTimeMillis()
+                if (!streaming || now - lastStreamSaveAt >= 3_000) {
+                    lastStreamSaveAt = now
                     saveLocked()
                 }
             }
+        }
+    }
+
+    private var lastStreamSaveAt = 0L
+
+    /**
+     * If the last saved bubble was still streaming when the process died,
+     * that turn never finished: mark it interrupted (keeping any partial
+     * text) and return the user prompt before it so the UI can offer a
+     * one-tap resend. Returns null when nothing was interrupted.
+     * Also heals pre-v0.14 histories where a dead turn left a permanent
+     * "Thinking..." bubble (streaming flag was not persisted then).
+     */
+    fun recoverInterrupted(): String? {
+        synchronized(lock) {
+            ensureLoaded()
+            val last = messages.lastOrNull() ?: return null
+            if (last.isUser) return null
+            val stuck = last.isStreaming || last.text.trim() == "Thinking..."
+            if (!stuck) return null
+            val note = "[Jawab adhoora reh gaya — app beech me band ho gaya tha.]"
+            val healed = if (last.text.isBlank() || last.text.trim() == "Thinking...") {
+                note
+            } else {
+                last.text.trimEnd() + "\n\n" + note
+            }
+            messages[messages.lastIndex] =
+                last.copy(text = healed, isStreaming = false)
+            saveLocked()
+            return messages.dropLast(1).lastOrNull { it.isUser }?.text
         }
     }
 
@@ -71,7 +106,7 @@ class ChatStore(private val paths: EnvPaths) {
                         isUser = obj.optBoolean("isUser", false),
                         text = obj.optString("text", ""),
                         agentLabel = obj.optString("agentLabel", ""),
-                        isStreaming = false,
+                        isStreaming = obj.optBoolean("isStreaming", false),
                         createdAt = obj.optLong("createdAt", 0L),
                     )
                 )
@@ -91,6 +126,7 @@ class ChatStore(private val paths: EnvPaths) {
                 obj.put("isUser", m.isUser)
                 obj.put("text", m.text)
                 obj.put("agentLabel", m.agentLabel)
+                obj.put("isStreaming", m.isStreaming)
                 obj.put("createdAt", m.createdAt)
                 arr.put(obj)
             }
