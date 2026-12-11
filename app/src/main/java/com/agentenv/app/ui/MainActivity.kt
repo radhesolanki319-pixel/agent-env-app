@@ -77,7 +77,9 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         app = application as AgentEnvApp
-        bridge = ChatAgentBridge(app.paths)
+        bridge = app.bridge
+        liveInstance = this
+        speechSuppressed = speechSuppressedInProcess
 
         setContentView(buildRootView())
         restoreDraft()
@@ -88,7 +90,24 @@ class MainActivity : Activity() {
         val interruptedPrompt =
             if (turnActiveInProcess) null else app.chatStore.recoverInterrupted()
         renderSavedMessages()
-        if (interruptedPrompt != null) {
+        if (bridge.isRunning() && turnActiveInProcess) {
+            // Recreated under a live turn (rotation etc.): reattach to
+            // the streaming bubble so chunks, the timer, and Stop all
+            // keep working on this instance instead of a dead one.
+            activeBubbleId = app.chatStore.list()
+                .lastOrNull { it.isStreaming && !it.isUser }?.id
+            turnStartedAt = turnStartedAtInProcess
+                .takeIf { it > 0 } ?: System.currentTimeMillis()
+            setStreamingUi(true)
+            renderStatusLine()
+            timerHandler.removeCallbacks(timerRunnable)
+            timerHandler.postDelayed(timerRunnable, 1_000)
+        } else if (retryPromptInProcess != null) {
+            // Recreated after a failed turn: keep the one-tap resend.
+            retryPrompt = retryPromptInProcess
+            statusLine.text = "Turn fail hua — dobara bhejne ke liye yahan tap karo"
+            statusLine.visibility = View.VISIBLE
+        } else if (interruptedPrompt != null) {
             retryPrompt = interruptedPrompt
             statusLine.text = "Pichla jawab adhoora reh gaya — dobara bhejne ke liye yahan tap karo"
             statusLine.visibility = View.VISIBLE
@@ -118,6 +137,9 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         isResumedFlag = false
+        // Chat saves are async now; make sure the newest bubbles are
+        // on disk before the app can be killed in the background.
+        app.chatStore.flush()
         super.onPause()
     }
 
@@ -181,8 +203,15 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         timerHandler.removeCallbacks(timerRunnable)
         app.setupManager.removeListener(setupListener)
-        speechSuppressed = true
-        bridge.stop()
+        if (liveInstance === this) liveInstance = null
+        // Only a real finish (user backing out) stops the turn.
+        // Recreation (rotation/theme) reattaches on the new instance,
+        // and a system reclaim of a stopped activity (low memory,
+        // "don't keep activities") must not kill a live CLI either.
+        if (isFinishing) {
+            speechSuppressed = true
+            bridge.stop()
+        }
         runCatching { tts?.stop(); tts?.shutdown() }
         tts = null
         super.onDestroy()
@@ -587,10 +616,14 @@ class MainActivity : Activity() {
 
     private fun onSendOrStop() {
         stopSpeech()
-        if (bridge.isRunning()) {
+        // turnActiveInProcess clears in onDone, a hair before the
+        // bridge clears isRunning(); a Send tap in that window is a
+        // send, not a Stop.
+        if (bridge.isRunning() && turnActiveInProcess) {
             // bridge.stop() still fires onDone with error==null; keep
             // that stopped/partial text from being read aloud.
             speechSuppressed = true
+            speechSuppressedInProcess = true
             bridge.stop()
             return
         }
@@ -610,6 +643,8 @@ class MainActivity : Activity() {
 
     private fun sendPrompt(text: String, addUserBubble: Boolean) {
         speechSuppressed = false
+        speechSuppressedInProcess = false
+        retryPromptInProcess = null
         val cfg = app.settings.load()
         if (addUserBubble) {
             val userMsg = app.chatStore.add(ChatMessage(isUser = true, text = text))
@@ -629,6 +664,7 @@ class MainActivity : Activity() {
         setStreamingUi(true)
         turnActiveInProcess = true
         turnStartedAt = System.currentTimeMillis()
+        turnStartedAtInProcess = turnStartedAt
         lastStatusText = "Soch raha hai"
         retryPrompt = null
         renderStatusLine()
@@ -642,57 +678,73 @@ class MainActivity : Activity() {
             prompt = text,
             config = cfg,
             onChunk = { streamed ->
-                runOnUiThread {
-                    if (activeBubbleId == agentMsg.id) {
-                        app.chatStore.updateText(agentMsg.id, streamed, streaming = true)
-                        setBubbleText(bubbleViews[agentMsg.id], streamed, isUser = false)
-                        scrollToBottom()
+                // Persist regardless of which activity instance is
+                // alive; paint on the live one (recreation-safe).
+                app.chatStore.updateText(agentMsg.id, streamed, streaming = true)
+                // Resolve the live instance inside the runnable, not
+                // here: recreation may swap instances between this
+                // background thread and the main looper running it.
+                timerHandler.post {
+                    val ui = liveInstance ?: this@MainActivity
+                    if (ui.activeBubbleId == agentMsg.id) {
+                        ui.setBubbleText(ui.bubbleViews[agentMsg.id], streamed, isUser = false)
+                        ui.scrollToBottom()
                     }
                 }
             },
             onStatus = { status ->
-                runOnUiThread {
-                    if (activeBubbleId == agentMsg.id) {
-                        lastStatusText = status
-                        renderStatusLine()
+                timerHandler.post {
+                    val ui = liveInstance ?: this@MainActivity
+                    if (ui.activeBubbleId == agentMsg.id) {
+                        ui.lastStatusText = status
+                        ui.renderStatusLine()
                     }
                 }
             },
             onDone = { finalText, error ->
-                runOnUiThread {
-                    val emptyReply = error == null && finalText.isBlank()
-                    val display = when {
-                        error != null && finalText.isNotEmpty() -> "$finalText\n\n[Error: $error]"
-                        error != null -> "Error: $error"
-                        emptyReply -> "[Agent ne khaali jawab diya — dobara bhejne ke liye neeche tap karo.]"
-                        else -> finalText
-                    }
-                    app.chatStore.updateText(agentMsg.id, display, streaming = false)
-                    setBubbleText(bubbleViews[agentMsg.id], display, isUser = false)
+                val emptyReply = error == null && finalText.isBlank()
+                val display = when {
+                    error != null && finalText.isNotEmpty() -> "$finalText\n\n[Error: $error]"
+                    error != null -> "Error: $error"
+                    emptyReply -> "[Agent ne khaali jawab diya — dobara bhejne ke liye neeche tap karo.]"
+                    else -> finalText
+                }
+                // Persist + flush before anything else: if the app is
+                // backgrounded, releasing the keepalive service below
+                // lets the OS kill the process, and a still-queued
+                // async save would lose the finished reply.
+                app.chatStore.updateText(agentMsg.id, display, streaming = false)
+                app.chatStore.flush()
+                turnActiveInProcess = false
+                turnStartedAtInProcess = 0L
+                retryPromptInProcess =
+                    if (error != null || emptyReply) text else null
+                timerHandler.post {
+                    val ui = liveInstance ?: this@MainActivity
+                    ui.setBubbleText(ui.bubbleViews[agentMsg.id], display, isUser = false)
                     if (error != null || emptyReply) {
                         // One tap resends the same prompt (no duplicate
                         // user bubble) — network/agent hiccups are common
                         // on mobile data and retyping is the worst part.
-                        retryPrompt = text
-                        statusLine.text = "Turn fail hua — dobara bhejne ke liye yahan tap karo"
-                        statusLine.visibility = View.VISIBLE
+                        ui.retryPrompt = text
+                        ui.statusLine.text = "Turn fail hua — dobara bhejne ke liye yahan tap karo"
+                        ui.statusLine.visibility = View.VISIBLE
                     } else {
-                        retryPrompt = null
-                        statusLine.visibility = View.GONE
+                        ui.retryPrompt = null
+                        ui.statusLine.visibility = View.GONE
                     }
-                    activeBubbleId = null
-                    turnActiveInProcess = false
-                    turnStartedAt = 0L
-                    timerHandler.removeCallbacks(timerRunnable)
-                    setStreamingUi(false)
-                    SetupService.release(this@MainActivity)
-                    notifyTurnDone(cfg.agent.displayName, display, error != null)
+                    ui.activeBubbleId = null
+                    ui.turnStartedAt = 0L
+                    ui.timerHandler.removeCallbacks(ui.timerRunnable)
+                    ui.setStreamingUi(false)
+                    SetupService.release(ui)
+                    ui.notifyTurnDone(cfg.agent.displayName, display, error != null)
                     if (error == null && cfg.voiceReply && cfg.agent != AgentBackend.SHELL &&
-                        !speechSuppressed && !isDestroyed && !isFinishing
+                        !ui.speechSuppressed && !ui.isDestroyed && !ui.isFinishing
                     ) {
-                        speakReply(finalText)
+                        ui.speakReply(finalText)
                     }
-                    scrollToBottom()
+                    ui.scrollToBottom()
                 }
             },
         )
@@ -1058,5 +1110,21 @@ class MainActivity : Activity() {
         // turn" from "process restarted after a killed turn".
         @Volatile
         private var turnActiveInProcess = false
+
+        @Volatile
+        private var turnStartedAtInProcess = 0L
+
+        // The currently-created chat screen, if any. Turn callbacks
+        // are registered once at send time but must paint on whichever
+        // instance is alive when chunks arrive.
+        @Volatile
+        private var liveInstance: MainActivity? = null
+
+        // Turn-adjacent UI state that must survive recreation too.
+        @Volatile
+        private var retryPromptInProcess: String? = null
+
+        @Volatile
+        private var speechSuppressedInProcess = false
     }
 }

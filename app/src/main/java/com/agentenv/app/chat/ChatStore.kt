@@ -5,6 +5,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
@@ -20,6 +24,40 @@ class ChatStore(private val paths: EnvPaths) {
     private val messages = ArrayList<ChatMessage>()
     private val historyFile: File get() = File(paths.agentEnvDir, "chat_history.json")
     private var loaded = false
+
+    // History writes (JSON build + fsync) used to run on the caller's
+    // thread — usually the main thread during streaming, where an
+    // fsync can visibly stutter the chat. Saves now snapshot under
+    // the lock and write on one background thread; rapid saves
+    // coalesce to the newest snapshot instead of queueing up.
+    private val writer = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "chat-store-writer").apply { isDaemon = true }
+    }
+    private val pendingSnapshot = AtomicReference<List<ChatMessage>?>(null)
+    private val writerActive = AtomicBoolean(false)
+
+    /** Block (briefly) until the newest queued save is on disk.
+     *  Called when the app backgrounds, so a kill right after cannot
+     *  lose the last bubbles to a still-queued async write. */
+    fun flush() {
+        if (pendingSnapshot.get() == null && !writerActive.get()) return
+        runCatching {
+            writer.submit { drainSaves() }.get(1_500, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun drainSaves() {
+        while (true) {
+            val snapshot = pendingSnapshot.getAndSet(null) ?: break
+            writeSnapshot(snapshot)
+        }
+        writerActive.set(false)
+        // A save may have landed between the last check and clearing
+        // the flag; if so, restart the drain instead of stranding it.
+        if (pendingSnapshot.get() != null && writerActive.compareAndSet(false, true)) {
+            writer.execute { drainSaves() }
+        }
+    }
 
     fun list(): List<ChatMessage> {
         synchronized(lock) {
@@ -153,13 +191,20 @@ class ChatStore(private val paths: EnvPaths) {
     }
 
     private fun saveLocked() {
+        // Bound in-memory growth too, not just the file: a very long
+        // session must not hold every bubble forever.
+        while (messages.size > 200) messages.removeAt(0)
+        pendingSnapshot.set(messages.toList())
+        if (writerActive.compareAndSet(false, true)) {
+            writer.execute { drainSaves() }
+        }
+    }
+
+    private fun writeSnapshot(snapshot: List<ChatMessage>) {
         runCatching {
             paths.agentEnvDir.mkdirs()
-            // Bound in-memory growth too, not just the file: a very long
-            // session must not hold every bubble forever.
-            while (messages.size > 200) messages.removeAt(0)
             val arr = JSONArray()
-            val tail = if (messages.size > 100) messages.subList(messages.size - 100, messages.size) else messages
+            val tail = if (snapshot.size > 100) snapshot.subList(snapshot.size - 100, snapshot.size) else snapshot
             for (m in tail) {
                 if (m.text.isBlank()) continue
                 val obj = JSONObject()

@@ -1,6 +1,7 @@
 package com.agentenv.app
 
 import android.app.Application
+import com.agentenv.app.chat.ChatAgentBridge
 import com.agentenv.app.chat.ChatStore
 import com.agentenv.app.config.AppSettings
 import com.agentenv.app.env.EnvPaths
@@ -16,6 +17,14 @@ class AgentEnvApp : Application() {
     lateinit var chatStore: ChatStore
         private set
 
+    // One bridge for the whole process: a turn must survive activity
+    // recreation (rotation, theme change). When each MainActivity
+    // made its own bridge, the recreated screen saw isRunning()==false
+    // under a live turn — Stop looked like Send and could start an
+    // overlapping turn while the first CLI kept running unseen.
+    lateinit var bridge: ChatAgentBridge
+        private set
+
     override fun onCreate() {
         super.onCreate()
         settings = AppSettings(this)
@@ -23,6 +32,7 @@ class AgentEnvApp : Application() {
         installCrashRecorder()
         setupManager = SetupManager(this, settings, paths)
         chatStore = ChatStore(paths)
+        bridge = ChatAgentBridge(paths)
     }
 
     // Record the full cause chain of any crash to logs/last-crash.txt

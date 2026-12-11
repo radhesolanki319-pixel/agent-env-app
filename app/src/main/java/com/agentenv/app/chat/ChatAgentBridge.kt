@@ -4,6 +4,7 @@ import com.agentenv.app.config.AgentBackend
 import com.agentenv.app.config.UserConfig
 import com.agentenv.app.env.EnvPaths
 import com.agentenv.app.runtime.OutputSanitizer
+import com.agentenv.app.runtime.ProcessTree
 import com.agentenv.app.runtime.ShellRunner
 import org.json.JSONObject
 import java.io.BufferedReader
@@ -84,12 +85,9 @@ class ChatAgentBridge(
                         System.currentTimeMillis() - lastLineAt.get() > inactivityLimitMs
                     ) {
                         timedOut.set(true)
-                        runCatching { process.destroy() }
-                        Thread.sleep(400)
-                        if (process.isAlive) runCatching { process.destroyForcibly() }
-                        // A grandchild may still hold the stdout pipe;
-                        // closing our end unblocks the reader at once.
-                        runCatching { process.inputStream.close() }
+                        // Whole tree: a surviving grandchild would
+                        // keep the pipe (and the turn) wedged.
+                        ProcessTree.killTree(process)
                         break
                     }
                 }
@@ -116,23 +114,14 @@ class ChatAgentBridge(
      *  tapped before the process existed. */
     private fun registerProcess(process: Process) {
         activeProcess = process
-        if (stopRequested.get()) runCatching { process.destroy() }
+        if (stopRequested.get()) executor.execute { ProcessTree.killTree(process) }
     }
 
     fun stop() {
         stopRequested.set(true)
         val p = activeProcess
         if (p != null) {
-            executor.execute {
-                runCatching { p.destroy() }
-                runCatching {
-                    Thread.sleep(400)
-                    if (p.isAlive) p.destroyForcibly()
-                    // Unblock readLine() even if a grandchild process
-                    // still holds the stdout pipe open.
-                    runCatching { p.inputStream.close() }
-                }
-            }
+            executor.execute { ProcessTree.killTree(p) }
         }
     }
 
@@ -395,13 +384,13 @@ class ChatAgentBridge(
                                 accumulated.append(resp)
                                 onChunk(accumulated.toString())
                             }
-                            runCatching { process.destroy() }
+                            ProcessTree.killTree(process)
                             break
                         } else {
                             streamError = OutputSanitizer.cleanLine(
                                 result.optString("error").ifBlank { "Antigravity returned status: $status" }
                             )
-                            runCatching { process.destroy() }
+                            ProcessTree.killTree(process)
                             break
                         }
                     }
