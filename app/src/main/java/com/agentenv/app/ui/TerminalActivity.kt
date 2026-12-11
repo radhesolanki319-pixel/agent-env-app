@@ -50,7 +50,7 @@ class TerminalActivity : Activity() {
         loadCommandHistory()
         setContentView(buildRootView())
         startShellSession()
-        // One-tap flows (e.g. Settings -> Antigravity Sign-in) pass a command
+        // One-tap flows from Settings pass a command
         // to run as soon as the shell is up; user still does the login taps.
         intent.getStringExtra("run_command")?.takeIf { it.isNotBlank() }?.let { cmd ->
             window.decorView.postDelayed({ sendLine(cmd) }, 900)
@@ -137,7 +137,7 @@ class TerminalActivity : Activity() {
         root.addView(scrollView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
         // Quick helper bar (scrollable sideways: phone keyboards have no
-        // Esc / arrow / Ctrl keys, and agy login + apt prompts need them)
+        // Esc / arrow / Ctrl keys, and apt prompts need them)
         val quickBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(UiTheme.SURFACE)
@@ -149,7 +149,7 @@ class TerminalActivity : Activity() {
         quickBar.addView(makeChip("↓") { sendRaw("\u001B[B") }, spacedLp())
         quickBar.addView(makeChip("Tab") { sendRaw("\t") }, spacedLp())
         quickBar.addView(makeChip("Ctrl+D") { sendRaw("\u0004") }, spacedLp())
-        quickBar.addView(makeChip("Health") { sendLine("which bash node npm claude agy dpkg; claude --version 2>&1; agy --version 2>&1") }, spacedLp())
+        quickBar.addView(makeChip("Health") { sendLine("which bash python3 hermes dpkg; hermes --version 2>&1 | head -n1") }, spacedLp())
         quickBar.addView(makeChip("Crash Log") { sendLine("cat \"\$HOME/.agentenv/logs/last-crash.txt\" 2>/dev/null || echo no-crash-recorded") }, spacedLp())
         quickBar.addView(makeChip("Setup Log") { sendLine("tail -n 40 \"\$HOME/.agentenv/logs/setup.log\"") }, spacedLp())
         quickBar.addView(makeChip("Pichhla") { stepHistory(-1) }, spacedLp())

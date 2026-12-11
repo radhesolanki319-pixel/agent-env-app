@@ -65,7 +65,7 @@ class SetupService : Service() {
         }
         return Notification.Builder(this, CHANNEL_ID)
             .setContentTitle(reason ?: "Setting up environment")
-            .setContentText(if (reason == null) "Linux + Claude Code + Antigravity taiyaar ho raha hai..." else "Kaam chal raha hai, app band mat karo...")
+            .setContentText(if (reason == null) "Linux + Hermes Agent taiyaar ho raha hai..." else "Kaam chal raha hai, app band mat karo...")
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setOngoing(true)
             .build()

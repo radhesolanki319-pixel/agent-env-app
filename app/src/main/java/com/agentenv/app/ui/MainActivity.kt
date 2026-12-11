@@ -379,7 +379,7 @@ class MainActivity : Activity() {
             minHeight = dp(42)
         }
         // Attach a phone file: copied into ~/projects/attachments/ inside the
-        // Linux home so Claude Code / agy can actually read it; the path is
+        // Linux home so Hermes can actually read it; the path is
         // added to the message text (no raw terminal junk in chat).
         val attachBtn = Button(this).apply {
             text = "+"
@@ -491,7 +491,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // Fresh conversation: clears saved bubbles AND the persisted Claude/agy
+    // Fresh conversation: clears saved bubbles AND the persisted Hermes
     // session ids, so the next message starts a new CLI session instead of
     // resuming the old context. Provider/model/key settings are untouched.
     private fun confirmNewChat() {
@@ -504,7 +504,7 @@ class MainActivity : Activity() {
         }
         android.app.AlertDialog.Builder(this)
             .setTitle("New chat?")
-            .setMessage("Current chat history will be cleared and Claude / Antigravity will start a fresh session. Files and settings stay as they are.")
+            .setMessage("Current chat history will be cleared and Hermes will start a fresh session. Files and settings stay as they are.")
             .setPositiveButton("New chat") { _, _ ->
                 stopSpeech()
                 bridge.resetConversations()
@@ -574,7 +574,7 @@ class MainActivity : Activity() {
                 }
             }
             SetupPhase.READY -> {
-                if (cfg.apiKey.isBlank() && cfg.agent == AgentBackend.CLAUDE) {
+                if (cfg.apiKey.isBlank() && cfg.agent == AgentBackend.HERMES) {
                     statusBanner.visibility = View.VISIBLE
                     statusText.setTextColor(UiTheme.TEXT_SECONDARY)
                     statusText.text = "Environment ready. Add your API key in Settings to chat."

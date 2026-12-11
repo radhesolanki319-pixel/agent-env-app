@@ -121,7 +121,7 @@ class SettingsActivity : Activity() {
         }
         form.addView(agentSpinner, fieldLp())
 
-        form.addView(makeLabel("Claude Code Permission Mode"))
+        form.addView(makeLabel("Agent Permission Mode"))
         permissionSpinner = Spinner(this).apply {
             background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 10, UiTheme.BORDER)
             adapter = ArrayAdapter(
@@ -201,7 +201,7 @@ class SettingsActivity : Activity() {
         form.addView(saveBtn, buttonLp())
 
         val setupBtn = Button(this).apply {
-            text = "Re-run Automatic Tool Setup (Node / Claude 2.1.112 / agy)"
+            text = "Re-run Automatic Tool Setup (Python / Hermes Agent)"
             isAllCaps = false
             setTextColor(UiTheme.TEXT_PRIMARY)
             background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
@@ -212,26 +212,13 @@ class SettingsActivity : Activity() {
         }
         form.addView(setupBtn, buttonLp())
 
-        val agyLoginBtn = Button(this).apply {
-            text = "Antigravity Sign-in (agy login — ek baar)"
-            isAllCaps = false
-            setTextColor(UiTheme.TEXT_PRIMARY)
-            background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
-            setOnClickListener {
-                val intent = Intent(this@SettingsActivity, TerminalActivity::class.java)
-                intent.putExtra("run_command", "agy login")
-                startActivity(intent)
-            }
-        }
-        form.addView(agyLoginBtn, buttonLp())
-
         val aptBtn = Button(this).apply {
             text = "Update Linux Packages (apt update + upgrade)"
             isAllCaps = false
             setTextColor(UiTheme.TEXT_PRIMARY)
             background = UiTheme.roundedBox(this@SettingsActivity, UiTheme.SURFACE_ALT, 12, UiTheme.BORDER)
             setOnClickListener {
-                // Runs visibly in Terminal; dpkg wrapper + Claude repair
+                // Runs visibly in Terminal; dpkg wrapper guards
                 // guards restore themselves after package upgrades.
                 val intent = Intent(this@SettingsActivity, TerminalActivity::class.java)
                 intent.putExtra(
@@ -469,9 +456,7 @@ class SettingsActivity : Activity() {
             append("echo PREFIX=\$PREFIX; ")
             append("echo LINKER=").append(app.paths.linkerPath() ?: "direct").append("; ")
             append("echo BASH=\$(bash --version | head -n1); ")
-            append("echo NODE=\$(node --version 2>&1 || echo missing); ")
-            append("echo CLAUDE=\$(claude --version 2>&1 | head -n1 || echo missing); ")
-            append("echo AGY=\$(agy --version 2>&1 | head -n1 || echo missing); ")
+            append("echo HERMES=\$(hermes --version 2>&1 | head -n1 || echo missing); ")
             append("echo PYTHON=\$(python3 --version 2>&1 || echo missing); ")
             append("echo SSH=\$(ssh -V 2>&1 | head -n1 || echo missing); ")
             append("echo RG=\$(rg --version 2>/dev/null | head -n1 || echo missing); ")
@@ -479,7 +464,7 @@ class SettingsActivity : Activity() {
         }
         return runCatching {
             val proc = runner.startProcess(runner.buildBashCommandSpec(cmd, cfg, app.paths.homeDir))
-            // A wedged CLI (e.g. agy --version hanging) must not hang
+            // A wedged CLI must not hang
             // the health check / test report forever: read on a side
             // thread, give it 20s, then kill and report partial output.
             val outRef = java.util.concurrent.atomic.AtomicReference("")
@@ -736,12 +721,12 @@ class SettingsActivity : Activity() {
     }
 
     // Paths never backed up / never restored over: the API key lives in
-    // provider.env and ~/.claude/settings.json, caches are regenerable.
+    // provider.env and ~/.hermes/.env, caches are regenerable.
     private fun isExcluded(rel: String): Boolean =
         // ~/storage symlinks to the whole phone storage — never back it up.
         rel == "storage" || rel.startsWith("storage/") ||
             rel == ".agentenv/provider.env" ||
-            rel == ".claude/settings.json" ||
+            rel == ".hermes/.env" ||
             rel == ".cache" || rel.startsWith(".cache/") ||
             rel == ".npm/_cacache" || rel.startsWith(".npm/_cacache/") ||
             rel == ".agentenv/logs" || rel.startsWith(".agentenv/logs/")

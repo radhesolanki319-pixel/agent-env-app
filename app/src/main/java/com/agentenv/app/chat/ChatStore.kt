@@ -149,6 +149,18 @@ class ChatStore(private val paths: EnvPaths) {
         if (loaded) return
         loaded = true
         if (!historyFile.isFile) return
+        // A restored/hand-edited history far beyond anything the save
+        // path writes (100 bubbles x 60k chars) must not OOM or stall
+        // launch on readText: preserve it aside like a corrupt file.
+        if (historyFile.length() > MAX_HISTORY_FILE_BYTES) {
+            runCatching {
+                historyFile.copyTo(
+                    File(paths.agentEnvDir, "chat_history.bad.json"),
+                    overwrite = true,
+                )
+            }
+            return
+        }
         val parsed = runCatching {
             val arr = JSONArray(historyFile.readText())
             val seenIds = HashSet<String>()
@@ -165,8 +177,16 @@ class ChatStore(private val paths: EnvPaths) {
                     ChatMessage(
                         id = mid,
                         isUser = obj.optBoolean("isUser", false),
-                        text = obj.optString("text", ""),
-                        agentLabel = obj.optString("agentLabel", ""),
+                        // Cap on load too, not just on save: one giant
+                        // restored bubble must not bloat memory/views.
+                        text = obj.optString("text", "")
+                            .let {
+                                if (it.length > MAX_PERSISTED_CHARS) {
+                                    it.take(MAX_PERSISTED_CHARS) +
+                                        "\n\n[Baaki hissa history me save nahi hua — bahut lamba tha.]"
+                                } else it
+                            },
+                        agentLabel = obj.optString("agentLabel", "").take(100),
                         isStreaming = obj.optBoolean("isStreaming", false),
                         createdAt = obj.optLong("createdAt", 0L),
                     )
@@ -248,5 +268,6 @@ class ChatStore(private val paths: EnvPaths) {
 
     companion object {
         private const val MAX_PERSISTED_CHARS = 60_000
+        private const val MAX_HISTORY_FILE_BYTES = 8L * 1024 * 1024
     }
 }

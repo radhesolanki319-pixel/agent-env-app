@@ -4,13 +4,14 @@ import android.content.Context
 import android.content.SharedPreferences
 
 enum class AgentBackend(val id: String, val displayName: String) {
-    CLAUDE("claude", "Claude Code"),
-    AGY("agy", "Antigravity (agy)"),
+    HERMES("hermes", "Hermes Agent"),
     SHELL("shell", "Linux Shell");
 
     companion object {
+        // Old installs stored "claude"/"agy"; both map to Hermes now
+        // (user order 2026-12-11: Claude + Antigravity hataye gaye).
         fun fromId(id: String?): AgentBackend =
-            entries.firstOrNull { it.id == id } ?: CLAUDE
+            entries.firstOrNull { it.id == id } ?: HERMES
     }
 }
 
@@ -25,7 +26,7 @@ enum class ProviderPreset(val id: String, val displayName: String, val defaultBa
     }
 }
 
-// How much Claude Code may do without asking. In headless (-p) chat there
+// How much the agent may do without asking. In headless (-p) chat there
 // is no approval prompt to answer, so "default" can silently block edits;
 // acceptEdits is the safe middle, bypass is the user's explicit choice.
 enum class PermissionMode(val id: String, val displayName: String, val cliValue: String) {
@@ -48,7 +49,7 @@ data class UserConfig(
     val permissionMode: PermissionMode = PermissionMode.ACCEPT_EDITS,
     val voiceReply: Boolean = false,
 ) {
-    // Claude Code expects ANTHROPIC_BASE_URL without the trailing /v1 suffix.
+    // Hermes/provider expects ANTHROPIC_BASE_URL without the trailing /v1 suffix.
     fun anthropicRootUrl(): String {
         val trimmed = baseUrl.trim().trimEnd('/')
         return if (trimmed.endsWith("/v1")) trimmed.removeSuffix("/v1") else trimmed
@@ -70,14 +71,22 @@ class AppSettings(context: Context) {
 
     fun load(): UserConfig {
         val preset = ProviderPreset.fromId(prefs.getString(KEY_PRESET, ProviderPreset.FREELLMAPI.id))
-        val agent = AgentBackend.fromId(prefs.getString(KEY_AGENT, AgentBackend.CLAUDE.id))
+        val agent = AgentBackend.fromId(prefs.getString(KEY_AGENT, AgentBackend.HERMES.id))
+        // Paste hygiene, not a reset: keys/model ids/URLs never contain
+        // whitespace, but a pasted value often carries a trailing newline
+        // or spaces that make auth fail with a cryptic provider error.
+        // A URL typed without a scheme gets https:// so the CLI can use it.
         val baseUrl = prefs.getString(KEY_BASE_URL, null)
+            ?.filterNot { it.isWhitespace() }
             ?.takeIf { it.isNotBlank() }
+            ?.let { if ("://" in it) it else "https://$it" }
             ?: ProviderPreset.FREELLMAPI.defaultBaseUrl
         val model = prefs.getString(KEY_MODEL, null)
+            ?.filterNot { it.isWhitespace() }
             ?.takeIf { it.isNotBlank() }
             ?: ProviderPreset.FREELLMAPI.defaultModel
-        val apiKey = prefs.getString(KEY_API_KEY, "") ?: ""
+        val apiKey = (prefs.getString(KEY_API_KEY, "") ?: "")
+            .filterNot { it.isWhitespace() }
         val permissionMode = PermissionMode.fromId(prefs.getString(KEY_PERMISSION_MODE, null))
         val voiceReply = prefs.getBoolean(KEY_VOICE_REPLY, false)
         return UserConfig(
@@ -95,9 +104,9 @@ class AppSettings(context: Context) {
         prefs.edit()
             .putString(KEY_AGENT, config.agent.id)
             .putString(KEY_PRESET, config.preset.id)
-            .putString(KEY_BASE_URL, config.baseUrl.trim())
-            .putString(KEY_MODEL, config.model.trim())
-            .putString(KEY_API_KEY, config.apiKey.trim())
+            .putString(KEY_BASE_URL, config.baseUrl.filterNot { it.isWhitespace() })
+            .putString(KEY_MODEL, config.model.filterNot { it.isWhitespace() })
+            .putString(KEY_API_KEY, config.apiKey.filterNot { it.isWhitespace() })
             .putString(KEY_PERMISSION_MODE, config.permissionMode.id)
             .putBoolean(KEY_VOICE_REPLY, config.voiceReply)
             .apply()

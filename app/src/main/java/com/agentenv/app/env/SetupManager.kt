@@ -11,6 +11,8 @@ import com.agentenv.app.runtime.ShellRunner
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.io.RandomAccessFile
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -45,6 +47,11 @@ class SetupManager(
     var currentState: SetupState = SetupState()
         private set
 
+    // appendLog (setup thread) and updateState (setup + installer
+    // callbacks) both copy-modify currentState; without a lock one
+    // can overwrite the other's phase/logTail update.
+    private val stateLock = Any()
+
     // CAS-guarded: two near-simultaneous ensureReadyAsync calls (launch
     // + Retry tap) must never run two setups over the same prefix.
     private val running = AtomicBoolean(false)
@@ -77,7 +84,7 @@ class SetupManager(
         SetupService.start(context)
         executor.execute {
             try {
-                // Low-storage preflight: bootstrap + Node + Claude + agy
+                // Low-storage preflight: bootstrap + Python + Hermes
                 // need roughly 700 MB. Failing halfway with a cryptic apt
                 // error (and auto-retrying it 3x) helps nobody — say the
                 // real reason once, clearly, before starting. Skipped
@@ -141,12 +148,12 @@ class SetupManager(
             }
 
             if (forceToolSetup || !paths.setupDoneMarker.isFile) {
-                updateState(SetupPhase.INSTALLING_TOOLS, "Installing Node, Claude Code 2.1.112, and agy...")
+                updateState(SetupPhase.INSTALLING_TOOLS, "Installing Python and Hermes Agent...")
                 val ok = runSetupScript(config)
                 LinkerShimGenerator.ensureShims(paths, force = true)
                 if (ok) {
                     paths.setupDoneMarker.writeText("ok\n")
-                    updateState(SetupPhase.READY, "Environment ready (Claude Code 2.1.112 + agy)")
+                    updateState(SetupPhase.READY, "Environment ready (Hermes Agent)")
                     null
                 } else {
                     "Tool setup incomplete (open Terminal or Settings to retry)."
@@ -224,8 +231,16 @@ class SetupManager(
         } finally {
             watchdogDone.set(true)
         }
-        val code = process.waitFor()
-        return code == 0 && sawOk
+        // Stdout EOF does not prove the process exited: a wedged child
+        // that closed its output would hang setup (and auto-retry)
+        // forever here. Give it a grace period, then kill the tree.
+        if (!process.waitFor(60, TimeUnit.SECONDS)) {
+            appendLog("Setup watchdog: output band, process atka — killing")
+            ProcessTree.killTree(process)
+            process.waitFor(10, TimeUnit.SECONDS)
+            return false
+        }
+        return process.exitValue() == 0 && sawOk
     }
 
     private fun appendLog(line: String) {
@@ -235,18 +250,29 @@ class SetupManager(
             // must not grow without bound. Keep the newest ~128 KB.
             val log = paths.setupLogFile
             if (log.isFile && log.length() > 512 * 1024) {
-                val tail = log.readBytes().let { it.copyOfRange((it.size - 128 * 1024).coerceAtLeast(0), it.size) }
+                // Read only the tail: readBytes() on a log that somehow
+                // grew huge would spike memory on every setup line.
+                val keep = 128 * 1024
+                val tail = ByteArray(keep)
+                RandomAccessFile(log, "r").use { raf ->
+                    raf.seek(log.length() - keep)
+                    raf.readFully(tail)
+                }
                 log.writeBytes(tail)
             }
             log.appendText(line + "\n")
         }
-        val updated = (currentState.logTail + line).takeLast(40)
-        currentState = currentState.copy(logTail = updated)
+        synchronized(stateLock) {
+            val updated = (currentState.logTail + line).takeLast(40)
+            currentState = currentState.copy(logTail = updated)
+        }
     }
 
     private fun updateState(phase: SetupPhase, message: String) {
-        val next = currentState.copy(phase = phase, message = message)
-        currentState = next
+        val next = synchronized(stateLock) {
+            currentState.copy(phase = phase, message = message)
+                .also { currentState = it }
+        }
         mainHandler.post {
             for (l in listeners) {
                 l(next)

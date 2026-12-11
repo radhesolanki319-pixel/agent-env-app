@@ -25,36 +25,22 @@ class ChatAgentBridge(
 
     // Session ids persist on disk so a conversation resumes after the app
     // process is killed / reopened (plan Phase 2), not only in-memory.
-    private val claudeSessionFile = File(paths.agentEnvDir, "claude-session-id")
-    private val agySessionFile = File(paths.agentEnvDir, "agy-conversation-id")
+    private val hermesSessionFile = File(paths.agentEnvDir, "hermes-session-started")
 
     @Volatile
-    private var claudeSessionId: String? = readSession(claudeSessionFile)
-
-    @Volatile
-    private var agyConversationId: String? = readSession(agySessionFile)
+    private var hermesSessionStarted: Boolean = hermesSessionFile.isFile
 
     private fun readSession(file: File): String? =
         runCatching { file.readText().trim().takeIf { it.isNotBlank() } }.getOrNull()
 
-    private fun saveClaudeSession(id: String) {
-        claudeSessionId = id
-        runCatching { paths.agentEnvDir.mkdirs(); claudeSessionFile.writeText(id) }
+    private fun markHermesSession() {
+        hermesSessionStarted = true
+        runCatching { paths.agentEnvDir.mkdirs(); hermesSessionFile.writeText("1") }
     }
 
-    private fun saveAgySession(id: String) {
-        agyConversationId = id
-        runCatching { paths.agentEnvDir.mkdirs(); agySessionFile.writeText(id) }
-    }
-
-    private fun clearClaudeSession() {
-        claudeSessionId = null
-        runCatching { claudeSessionFile.delete() }
-    }
-
-    private fun clearAgySession() {
-        agyConversationId = null
-        runCatching { agySessionFile.delete() }
+    private fun clearHermesSession() {
+        hermesSessionStarted = false
+        runCatching { hermesSessionFile.delete() }
     }
 
     private fun looksLikeStaleResume(text: String): Boolean {
@@ -126,8 +112,7 @@ class ChatAgentBridge(
     }
 
     fun resetConversations() {
-        clearClaudeSession()
-        clearAgySession()
+        clearHermesSession()
     }
 
     fun send(
@@ -157,8 +142,7 @@ class ChatAgentBridge(
         executor.execute {
             try {
                 when (config.agent) {
-                    AgentBackend.CLAUDE -> runClaude(prompt, config, onChunk, onStatus, finish, allowResumeRetry = true)
-                    AgentBackend.AGY -> runAgy(prompt, config, onChunk, onStatus, finish, allowResumeRetry = true)
+                    AgentBackend.HERMES -> runHermes(prompt, config, onChunk, onStatus, finish, allowResumeRetry = true)
                     AgentBackend.SHELL -> runShell(prompt, config, onChunk, finish)
                 }
             } catch (t: Throwable) {
@@ -170,7 +154,7 @@ class ChatAgentBridge(
         }
     }
 
-    private fun runClaude(
+    private fun runHermes(
         prompt: String,
         config: UserConfig,
         onChunk: (String) -> Unit,
@@ -178,10 +162,12 @@ class ChatAgentBridge(
         onDone: (String, String?) -> Unit,
         allowResumeRetry: Boolean,
     ) {
-        val cliJs = File(paths.prefixDir, "lib/node_modules/@anthropic-ai/claude-code/cli.js")
-        val claudeBin = File(paths.prefixDir, "bin/claude")
-        if (!cliJs.exists() && !claudeBin.exists()) {
-            onDone("", "Claude Code is not installed yet. Wait for setup to finish or check Terminal.")
+        val hermesBin = listOf(
+            File(paths.homeDir, ".local/bin/hermes"),
+            File(paths.prefixDir, "bin/hermes"),
+        ).firstOrNull { it.exists() }
+        if (hermesBin == null) {
+            onDone("", "Hermes Agent abhi install nahi hua. Setup pura hone do ya Terminal dekho.")
             return
         }
         if (config.apiKey.isBlank()) {
@@ -190,226 +176,28 @@ class ChatAgentBridge(
         }
 
         val model = config.model.ifBlank { "qwen3-235b" }
-        val resumeFlag = claudeSessionId?.let { " --resume ${q(it)}" } ?: ""
-        val permFlag = " --permission-mode ${config.permissionMode.cliValue}"
-        val claudeCmd = if (cliJs.exists()) {
-            "node ${q(cliJs.absolutePath)} -p ${q(prompt)} --output-format stream-json --include-partial-messages --verbose --model ${q(model)}$permFlag$resumeFlag"
-        } else {
-            "claude -p ${q(prompt)} --output-format stream-json --include-partial-messages --verbose --model ${q(model)}$permFlag$resumeFlag"
-        }
-
-        val spec = runner.buildBashCommandSpec(claudeCmd, config, paths.homeDir)
-        val process = runner.startProcess(spec)
-        registerProcess(process)
-        val watchdog = Watchdog(process).also { it.start() }
-        runCatching { process.outputStream.close() }
-
-        val accumulated = StringBuilder()
-        val nonJsonDiagnostics = ArrayList<String>()
-        var streamError: String? = null
-
-        BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-            while (true) {
-                val rawLine = runCatching { reader.readLine() }.getOrNull() ?: break
-                watchdog.touch()
-                val line = rawLine.trim()
-                if (line.isEmpty()) continue
-                if (!line.startsWith("{")) {
-                    val clean = OutputSanitizer.cleanLine(line)
-                    if (clean.isNotEmpty()) {
-                        if (nonJsonDiagnostics.size < 50) nonJsonDiagnostics.add(clean)
-                    }
-                    continue
-                }
-
-                val json = runCatching { JSONObject(line) }.getOrNull() ?: continue
-                val type = json.optString("type")
-                when (type) {
-                    "system" -> {
-                        val sid = json.optString("session_id")
-                        if (sid.isNotBlank()) saveClaudeSession(sid)
-                    }
-                    "stream_event" -> {
-                        val ev = json.optJSONObject("event")
-                        if (ev?.optString("type") == "content_block_start") {
-                            val block = ev.optJSONObject("content_block")
-                            if (block?.optString("type") == "tool_use") {
-                                onStatus(friendlyTool(block.optString("name")))
-                            }
-                        }
-                        val delta = ev?.optJSONObject("delta")
-                        if (delta?.optString("type") == "text_delta") {
-                            val chunk = OutputSanitizer.cleanChunk(delta.optString("text"))
-                            if (chunk.isNotEmpty()) {
-                                accumulated.append(chunk)
-                                onChunk(accumulated.toString())
-                            }
-                        }
-                    }
-                    "assistant" -> {
-                        val msgObj = json.optJSONObject("message")
-                        val content = msgObj?.optJSONArray("content")
-                        if (content != null && accumulated.isEmpty()) {
-                            for (i in 0 until content.length()) {
-                                val block = content.optJSONObject(i) ?: continue
-                                if (block.optString("type") == "tool_use") {
-                                    onStatus(friendlyTool(block.optString("name")))
-                                }
-                                if (block.optString("type") == "text") {
-                                    val text = OutputSanitizer.cleanChunk(block.optString("text"))
-                                    if (text.isNotEmpty()) {
-                                        accumulated.append(text)
-                                        onChunk(accumulated.toString())
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "result" -> {
-                        val sid = json.optString("session_id")
-                        if (sid.isNotBlank()) saveClaudeSession(sid)
-                        val isErr = json.optBoolean("is_error", false)
-                        val resText = OutputSanitizer.cleanChunk(json.optString("result"))
-                        if (isErr) {
-                            streamError = resText.ifBlank { "Claude Code returned an error." }
-                        } else if (resText.isNotBlank() && accumulated.isEmpty()) {
-                            accumulated.append(resText)
-                            onChunk(accumulated.toString())
-                        }
-                    }
-                }
-            }
-        }
-
-        val exitCode = runCatching { process.waitFor() }.getOrDefault(-1)
-        watchdog.finish()
-        if (stopRequested.get()) {
-            val partial = accumulated.toString().trim()
-            onDone(if (partial.isNotEmpty()) "$partial\n\n[Stopped]" else "[Stopped]", null)
-            return
-        }
-        if (watchdog.timedOut.get()) {
-            onDone(accumulated.toString().trim(), timeoutError)
-            return
-        }
-        if (streamError != null) {
-            if (allowResumeRetry && accumulated.isEmpty() && looksLikeStaleResume(streamError!!)) {
-                clearClaudeSession()
-                runClaude(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = false)
-                return
-            }
-            onDone(accumulated.toString().trim(), streamError)
-            return
-        }
-        val finalText = accumulated.toString().trim()
-        if (exitCode != 0 && finalText.isEmpty()) {
-            val diag = nonJsonDiagnostics.takeLast(6).joinToString("\n").ifBlank {
-                "Claude Code exited with code $exitCode"
-            }
-            if (allowResumeRetry && looksLikeStaleResume(diag)) {
-                clearClaudeSession()
-                runClaude(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = false)
-                return
-            }
-            onDone("", diag)
-        } else {
-            onDone(finalText.ifBlank { "(No output)" }, null)
-        }
-    }
-
-    private fun runAgy(
-        prompt: String,
-        config: UserConfig,
-        onChunk: (String) -> Unit,
-        onStatus: (String) -> Unit,
-        onDone: (String, String?) -> Unit,
-        allowResumeRetry: Boolean,
-    ) {
-        val agyBin = File(paths.homeDir, ".local/bin/agy")
-        if (!agyBin.exists()) {
-            onDone("", "Antigravity CLI (agy) is not installed yet. Wait for setup or check Terminal.")
-            return
-        }
-
-        val resumeArg = agyConversationId?.let { " --resume ${q(it)}" } ?: ""
-        val cmd = "${q(agyBin.absolutePath)} --input-format stream-json --output-format stream-json --print-timeout 5m --dangerously-skip-permissions$resumeArg"
+        // -z = oneshot prompt, -c = continue last session (Hermes CLI).
+        val continueFlag = if (hermesSessionStarted) " -c" else ""
+        val cmd = "${q(hermesBin.absolutePath)} -z ${q(prompt)} -m ${q(model)}$continueFlag"
         val spec = runner.buildBashCommandSpec(cmd, config, paths.homeDir)
         val process = runner.startProcess(spec)
         registerProcess(process)
         val watchdog = Watchdog(process).also { it.start() }
-
-        val requestLine = JSONObject()
-            .put("event", "user")
-            .put("message", JSONObject().put("content", prompt))
-            .toString() + "\n"
-        runCatching {
-            process.outputStream.write(requestLine.toByteArray(Charsets.UTF_8))
-            process.outputStream.flush()
-            process.outputStream.close()
-        }
+        runCatching { process.outputStream.close() }
+        onStatus("Hermes soch raha hai…")
 
         val accumulated = StringBuilder()
-        val nonJsonDiagnostics = ArrayList<String>()
-        var streamError: String? = null
-        var sawSuccess = false
-
+        val diagnostics = ArrayList<String>()
         BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
             while (true) {
                 val rawLine = runCatching { reader.readLine() }.getOrNull() ?: break
                 watchdog.touch()
-                val line = rawLine.trim()
-                if (line.isEmpty()) continue
-                if (!line.startsWith("{")) {
-                    val clean = OutputSanitizer.cleanLine(line)
-                    if (clean.isNotEmpty()) if (nonJsonDiagnostics.size < 50) nonJsonDiagnostics.add(clean)
-                    continue
-                }
-                val root = runCatching { JSONObject(line) }.getOrNull() ?: continue
-                when (root.optString("event")) {
-                    "init" -> {
-                        val cid = root.optString("conversation_id")
-                        if (cid.isNotBlank()) saveAgySession(cid)
-                    }
-                    "step_update" -> {
-                        val step = root.optJSONObject("step_update") ?: continue
-                        val stepType = step.optString("step_type")
-                        if (stepType.contains("tool", true) || stepType.contains("command", true)) {
-                            val toolName = step.optString("tool_name").ifBlank {
-                                step.optJSONObject("tool_info")?.optString("name").orEmpty()
-                            }
-                            if (toolName.isNotBlank() && step.optString("state") != "DONE") {
-                                onStatus(friendlyTool(toolName))
-                            }
-                        }
-                        val delta = OutputSanitizer.cleanChunk(step.optString("text_delta"))
-                        if (delta.isNotEmpty()) {
-                            accumulated.append(delta)
-                            onChunk(accumulated.toString())
-                        }
-                    }
-                    "result" -> {
-                        val result = root.optJSONObject("result") ?: root
-                        val cid = result.optString("conversation_id")
-                        if (cid.isNotBlank()) saveAgySession(cid)
-                        val status = result.optString("status", "")
-                        if (status.equals("SUCCESS", ignoreCase = true)) {
-                            sawSuccess = true
-                            val resp = OutputSanitizer.cleanChunk(result.optString("response"))
-                            if (resp.isNotBlank() && accumulated.isEmpty()) {
-                                accumulated.append(resp)
-                                onChunk(accumulated.toString())
-                            }
-                            ProcessTree.killTree(process)
-                            break
-                        } else {
-                            streamError = OutputSanitizer.cleanLine(
-                                result.optString("error").ifBlank { "Antigravity returned status: $status" }
-                            )
-                            ProcessTree.killTree(process)
-                            break
-                        }
-                    }
-                }
+                val clean = OutputSanitizer.cleanChunk(rawLine)
+                if (clean.isBlank()) continue
+                if (diagnostics.size < 50) diagnostics.add(clean)
+                if (accumulated.isNotEmpty()) accumulated.append('\n')
+                accumulated.append(clean)
+                onChunk(accumulated.toString())
             }
         }
 
@@ -424,43 +212,21 @@ class ChatAgentBridge(
             onDone(accumulated.toString().trim(), timeoutError)
             return
         }
-        if (streamError != null) {
-            if (allowResumeRetry && accumulated.isEmpty() && looksLikeStaleResume(streamError!!)) {
-                clearAgySession()
-                runAgy(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = false)
-                return
-            }
-            onDone(accumulated.toString().trim(), agyErrorText(streamError!!))
-            return
-        }
         val finalText = accumulated.toString().trim()
-        if (finalText.isEmpty() && exitCode != 0 && !sawSuccess) {
-            val diag = nonJsonDiagnostics.takeLast(6).joinToString("\n").ifBlank {
-                "Antigravity exited with code $exitCode"
+        if (exitCode != 0 && finalText.isEmpty()) {
+            val diag = diagnostics.takeLast(6).joinToString("\n").ifBlank {
+                "Hermes exited with code $exitCode"
             }
-            if (allowResumeRetry && looksLikeStaleResume(diag)) {
-                clearAgySession()
-                runAgy(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = false)
+            if (allowResumeRetry && hermesSessionStarted && looksLikeStaleResume(diag)) {
+                clearHermesSession()
+                runHermes(prompt, config, onChunk, onStatus, onDone, allowResumeRetry = false)
                 return
             }
-            onDone("", agyErrorText(diag))
+            onDone("", diag)
         } else {
+            markHermesSession()
             onDone(finalText.ifBlank { "(No output)" }, null)
         }
-    }
-
-    // Antigravity needs a one-time Google sign-in (agy login) that only the
-    // user can do; turn a raw auth failure into that exact next step.
-    private fun agyErrorText(raw: String): String {
-        val t = raw.lowercase()
-        val authLike = listOf(
-            "sign in", "login", "log in", "unauthorized", "unauthenticated",
-            "credential", "oauth", "authentication",
-        ).any { it in t }
-        return if (authLike) {
-            "Antigravity sign-in needed. Settings me 'Antigravity Sign-in' dabao, " +
-                "browser me Google login pura karo, phir yahan dobara bhejo.\n\n($raw)"
-        } else raw
     }
 
     // Clean one-line activity label for the chat status line — never raw
