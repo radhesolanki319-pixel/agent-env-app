@@ -115,14 +115,17 @@ class ChatStore(private val paths: EnvPaths) {
             val arr = JSONArray(historyFile.readText())
             val seenIds = HashSet<String>()
             for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
+                // One malformed entry (hand-edited/restored file) must
+                // not throw away the whole history: skip just that row.
+                val obj = runCatching { arr.getJSONObject(i) }.getOrNull() ?: continue
                 // Duplicate ids would make bubble lookup/update hit the
-                // wrong row; keep the first copy only.
-                val mid = obj.optString("id", "")
-                if (mid.isNotEmpty() && !seenIds.add(mid)) continue
+                // wrong row; keep the first copy only. Entries with no
+                // id get a fresh one so they stay addressable.
+                val mid = obj.optString("id", "").ifBlank { UUID.randomUUID().toString() }
+                if (!seenIds.add(mid)) continue
                 messages.add(
                     ChatMessage(
-                        id = obj.optString("id", UUID.randomUUID().toString()),
+                        id = mid,
                         isUser = obj.optBoolean("isUser", false),
                         text = obj.optString("text", ""),
                         agentLabel = obj.optString("agentLabel", ""),

@@ -87,6 +87,9 @@ class ChatAgentBridge(
                         runCatching { process.destroy() }
                         Thread.sleep(400)
                         if (process.isAlive) runCatching { process.destroyForcibly() }
+                        // A grandchild may still hold the stdout pipe;
+                        // closing our end unblocks the reader at once.
+                        runCatching { process.inputStream.close() }
                         break
                     }
                 }
@@ -101,7 +104,20 @@ class ChatAgentBridge(
         "Agent 12 minute se bilkul chup tha (network/provider atka lagta hai), " +
             "isliye turn band kar diya. Dobara bhejne ke liye neeche tap karo."
 
-    fun isRunning(): Boolean = activeProcess?.isAlive == true
+    // True from send() until the turn's onDone, including the window
+    // before the child process spawns. isRunning() used to check only
+    // the process, so a Stop tap in that window looked like a fresh
+    // send and could start a second overlapping turn.
+    private val running = AtomicBoolean(false)
+
+    fun isRunning(): Boolean = running.get()
+
+    /** Register a freshly spawned turn process; honour a Stop that was
+     *  tapped before the process existed. */
+    private fun registerProcess(process: Process) {
+        activeProcess = process
+        if (stopRequested.get()) runCatching { process.destroy() }
+    }
 
     fun stop() {
         stopRequested.set(true)
@@ -112,6 +128,9 @@ class ChatAgentBridge(
                 runCatching {
                     Thread.sleep(400)
                     if (p.isAlive) p.destroyForcibly()
+                    // Unblock readLine() even if a grandchild process
+                    // still holds the stdout pipe open.
+                    runCatching { p.inputStream.close() }
                 }
             }
         }
@@ -130,6 +149,7 @@ class ChatAgentBridge(
         onDone: (finalText: String, error: String?) -> Unit,
     ) {
         stopRequested.set(false)
+        running.set(true)
         executor.execute {
             try {
                 when (config.agent) {
@@ -141,6 +161,7 @@ class ChatAgentBridge(
                 onDone("", t.message ?: "Unexpected error")
             } finally {
                 activeProcess = null
+                running.set(false)
             }
         }
     }
@@ -175,7 +196,7 @@ class ChatAgentBridge(
 
         val spec = runner.buildBashCommandSpec(claudeCmd, config, paths.homeDir)
         val process = runner.startProcess(spec)
-        activeProcess = process
+        registerProcess(process)
         val watchdog = Watchdog(process).also { it.start() }
         runCatching { process.outputStream.close() }
 
@@ -185,7 +206,7 @@ class ChatAgentBridge(
 
         BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
             while (true) {
-                val rawLine = reader.readLine() ?: break
+                val rawLine = runCatching { reader.readLine() }.getOrNull() ?: break
                 watchdog.touch()
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
@@ -256,7 +277,7 @@ class ChatAgentBridge(
             }
         }
 
-        val exitCode = process.waitFor()
+        val exitCode = runCatching { process.waitFor() }.getOrDefault(-1)
         watchdog.finish()
         if (stopRequested.get()) {
             val partial = accumulated.toString().trim()
@@ -310,24 +331,27 @@ class ChatAgentBridge(
         val cmd = "${q(agyBin.absolutePath)} --input-format stream-json --output-format stream-json --print-timeout 5m --dangerously-skip-permissions$resumeArg"
         val spec = runner.buildBashCommandSpec(cmd, config, paths.homeDir)
         val process = runner.startProcess(spec)
-        activeProcess = process
+        registerProcess(process)
         val watchdog = Watchdog(process).also { it.start() }
 
         val requestLine = JSONObject()
             .put("event", "user")
             .put("message", JSONObject().put("content", prompt))
             .toString() + "\n"
-        process.outputStream.write(requestLine.toByteArray(Charsets.UTF_8))
-        process.outputStream.flush()
-        process.outputStream.close()
+        runCatching {
+            process.outputStream.write(requestLine.toByteArray(Charsets.UTF_8))
+            process.outputStream.flush()
+            process.outputStream.close()
+        }
 
         val accumulated = StringBuilder()
         val nonJsonDiagnostics = ArrayList<String>()
         var streamError: String? = null
+        var sawSuccess = false
 
         BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
             while (true) {
-                val rawLine = reader.readLine() ?: break
+                val rawLine = runCatching { reader.readLine() }.getOrNull() ?: break
                 watchdog.touch()
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
@@ -365,6 +389,7 @@ class ChatAgentBridge(
                         if (cid.isNotBlank()) saveAgySession(cid)
                         val status = result.optString("status", "")
                         if (status.equals("SUCCESS", ignoreCase = true)) {
+                            sawSuccess = true
                             val resp = OutputSanitizer.cleanChunk(result.optString("response"))
                             if (resp.isNotBlank() && accumulated.isEmpty()) {
                                 accumulated.append(resp)
@@ -405,7 +430,7 @@ class ChatAgentBridge(
             return
         }
         val finalText = accumulated.toString().trim()
-        if (finalText.isEmpty() && exitCode != 0) {
+        if (finalText.isEmpty() && exitCode != 0 && !sawSuccess) {
             val diag = nonJsonDiagnostics.takeLast(6).joinToString("\n").ifBlank {
                 "Antigravity exited with code $exitCode"
             }
@@ -457,13 +482,13 @@ class ChatAgentBridge(
     ) {
         val spec = runner.buildBashCommandSpec(command, config, paths.homeDir)
         val process = runner.startProcess(spec)
-        activeProcess = process
+        registerProcess(process)
         runCatching { process.outputStream.close() }
 
         val accumulated = StringBuilder()
         BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
             while (true) {
-                val rawLine = reader.readLine() ?: break
+                val rawLine = runCatching { reader.readLine() }.getOrNull() ?: break
                 val clean = OutputSanitizer.cleanChunk(rawLine)
                 if (accumulated.isNotEmpty()) accumulated.append('\n')
                 accumulated.append(clean)

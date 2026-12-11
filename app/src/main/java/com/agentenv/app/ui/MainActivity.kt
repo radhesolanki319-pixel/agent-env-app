@@ -596,6 +596,14 @@ class MainActivity : Activity() {
         }
         val text = inputField.text.toString().trim()
         if (text.isEmpty()) return
+        if (text.length > 100_000) {
+            // The prompt travels inside the CLI command line, which the
+            // OS caps near 128 KB — a giant paste would die with a
+            // cryptic exec error. Keep the draft and say so plainly.
+            statusLine.text = "Message bahut lamba hai (${text.length / 1000}k akshar) — chhota karo ya file attach karo"
+            statusLine.visibility = View.VISIBLE
+            return
+        }
         inputField.setText("")
         sendPrompt(text, addUserBubble = true)
     }
@@ -652,14 +660,16 @@ class MainActivity : Activity() {
             },
             onDone = { finalText, error ->
                 runOnUiThread {
+                    val emptyReply = error == null && finalText.isBlank()
                     val display = when {
                         error != null && finalText.isNotEmpty() -> "$finalText\n\n[Error: $error]"
                         error != null -> "Error: $error"
+                        emptyReply -> "[Agent ne khaali jawab diya — dobara bhejne ke liye neeche tap karo.]"
                         else -> finalText
                     }
                     app.chatStore.updateText(agentMsg.id, display, streaming = false)
                     setBubbleText(bubbleViews[agentMsg.id], display, isUser = false)
-                    if (error != null) {
+                    if (error != null || emptyReply) {
                         // One tap resends the same prompt (no duplicate
                         // user bubble) — network/agent hiccups are common
                         // on mobile data and retyping is the worst part.
