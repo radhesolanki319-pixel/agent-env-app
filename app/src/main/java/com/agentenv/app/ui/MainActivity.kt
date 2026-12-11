@@ -40,6 +40,7 @@ class MainActivity : Activity() {
     private lateinit var statusLine: TextView
 
     private val bubbleViews = HashMap<String, TextView>()
+    private val rowViews = HashMap<String, View>()
     private var activeBubbleId: String? = null
     private var isResumedFlag = false
     private var retryPrompt: String? = null
@@ -280,6 +281,23 @@ class MainActivity : Activity() {
         statusBanner.addView(statusActionBtn)
         root.addView(statusBanner)
 
+        // Slim utility bar: chat search + jump back to the newest message
+        // (smart auto-scroll lets the user read old messages mid-stream;
+        // without this, getting back down meant manual scrolling).
+        val utilBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(UiTheme.BG)
+            setPadding(dp(12), dp(6), dp(12), dp(0))
+        }
+        utilBar.addView(makeHeaderAction("Khoj") { showChatSearch() })
+        val bottomBtn = makeHeaderAction("\u2193 Neeche") { scrollToBottom(force = true) }
+        utilBar.addView(bottomBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(8) })
+        root.addView(utilBar)
+
         // Chat message area
         scrollView = ScrollView(this).apply {
             isFillViewport = true
@@ -391,6 +409,59 @@ class MainActivity : Activity() {
         return root
     }
 
+    // Chat search: find an old message by word and jump straight to it.
+    // Searches saved bubbles only (the welcome bubble is not stored).
+    private fun showChatSearch() {
+        val input = EditText(this).apply {
+            hint = "Kya khojna hai?"
+            setSingleLine(true)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Chat me khoj")
+            .setView(input)
+            .setPositiveButton("Khojo") { _, _ ->
+                val query = input.text.toString().trim()
+                if (query.isNotEmpty()) showSearchResults(query)
+            }
+            .setNegativeButton("Band karo", null)
+            .show()
+    }
+
+    private fun showSearchResults(query: String) {
+        val hits = app.chatStore.list().filter {
+            it.text.contains(query, ignoreCase = true)
+        }
+        if (hits.isEmpty()) {
+            android.widget.Toast.makeText(
+                this, "\"$query\" nahi mila", android.widget.Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        val labels = hits.map { m ->
+            val who = if (m.isUser) "Tum" else m.agentLabel.ifBlank { "Agent" }
+            val flat = m.text.replace(Regex("\\s+"), " ").trim()
+            val at = flat.indexOf(query, ignoreCase = true).coerceAtLeast(0)
+            val start = (at - 30).coerceAtLeast(0)
+            val snippet = flat.substring(start, (start + 90).coerceAtMost(flat.length))
+            "$who: " + (if (start > 0) "..." else "") + snippet
+        }.toTypedArray()
+        android.app.AlertDialog.Builder(this)
+            .setTitle("${hits.size} jagah mila")
+            .setItems(labels) { _, which -> jumpToMessage(hits[which].id) }
+            .setNegativeButton("Band karo", null)
+            .show()
+    }
+
+    private fun jumpToMessage(id: String) {
+        val row = rowViews[id] ?: return
+        scrollView.post {
+            scrollView.smoothScrollTo(0, (row.top - dp(12)).coerceAtLeast(0))
+            // Brief highlight so the found bubble is obvious on arrival.
+            row.setBackgroundColor(UiTheme.SURFACE_ALT)
+            timerHandler.postDelayed({ row.setBackgroundColor(0) }, 1_600)
+        }
+    }
+
     // Fresh conversation: clears saved bubbles AND the persisted Claude/agy
     // session ids, so the next message starts a new CLI session instead of
     // resuming the old context. Provider/model/key settings are untouched.
@@ -496,6 +567,7 @@ class MainActivity : Activity() {
     private fun renderSavedMessages() {
         messageList.removeAllViews()
         bubbleViews.clear()
+        rowViews.clear()
         val items = app.chatStore.list()
         if (items.isEmpty()) {
             addBubbleView(
@@ -685,6 +757,7 @@ class MainActivity : Activity() {
             bubbleContainer.addView(time)
         }
         bubbleViews[msg.id] = body
+        rowViews[msg.id] = row
 
         row.addView(bubbleContainer)
         messageList.addView(row)

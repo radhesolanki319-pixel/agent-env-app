@@ -87,6 +87,10 @@ class ChatStore(private val paths: EnvPaths) {
 
     fun clear() {
         synchronized(lock) {
+            // Mark loaded first: clearing before the first load must not
+            // let a later ensureLoaded() resurrect the old history file
+            // contents into memory after the wipe.
+            loaded = true
             messages.clear()
             saveLocked()
         }
