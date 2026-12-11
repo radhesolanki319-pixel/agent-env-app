@@ -732,22 +732,62 @@ class MainActivity : Activity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
             setTextIsSelectable(true)
             maxWidth = (resources.displayMetrics.widthPixels * 0.80f).toInt()
-            // Long-press copies the whole bubble (selectable text alone is
-            // fiddly on a phone for long agent replies).
+            // Long-press menu: copy the whole bubble (selectable text
+            // alone is fiddly on a phone for long agent replies) or
+            // delete just this one message.
             setOnLongClickListener {
-                val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE)
-                    as android.content.ClipboardManager
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("AgentEnv", text))
-                android.widget.Toast.makeText(
-                    this@MainActivity, "Copied", android.widget.Toast.LENGTH_SHORT,
-                ).show()
+                val rawText = app.chatStore.list().firstOrNull { it.id == msg.id }?.text
+                    ?: text.toString()
+                val options = arrayOf("Copy karo", "Yeh message hatao")
+                android.app.AlertDialog.Builder(this@MainActivity)
+                    .setItems(options) { _, which ->
+                        when (which) {
+                            0 -> {
+                                val cm = getSystemService(
+                                    android.content.Context.CLIPBOARD_SERVICE,
+                                ) as android.content.ClipboardManager
+                                cm.setPrimaryClip(
+                                    android.content.ClipData.newPlainText("AgentEnv", rawText),
+                                )
+                                android.widget.Toast.makeText(
+                                    this@MainActivity, "Copied",
+                                    android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                            1 -> {
+                                if (msg.id == activeBubbleId) {
+                                    android.widget.Toast.makeText(
+                                        this@MainActivity,
+                                        "Jawab abhi aa raha hai — pehle Stop karo",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                } else if (app.chatStore.remove(msg.id)) {
+                                    renderSavedMessages()
+                                    android.widget.Toast.makeText(
+                                        this@MainActivity, "Message hat gaya",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+                    .show()
                 true
             }
         }
         bubbleContainer.addView(body)
         if (msg.createdAt > 0L) {
             val time = TextView(this).apply {
-                text = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
+                // Today: just the time. Older: date too, so a bubble
+                // from last week does not look like this morning's.
+                val cal = java.util.Calendar.getInstance()
+                val today = cal.get(java.util.Calendar.DAY_OF_YEAR) to
+                    cal.get(java.util.Calendar.YEAR)
+                cal.timeInMillis = msg.createdAt
+                val msgDay = cal.get(java.util.Calendar.DAY_OF_YEAR) to
+                    cal.get(java.util.Calendar.YEAR)
+                val pattern = if (msgDay == today) "HH:mm" else "dd MMM, HH:mm"
+                text = java.text.SimpleDateFormat(pattern, java.util.Locale.getDefault())
                     .format(java.util.Date(msg.createdAt))
                 setTextColor(UiTheme.TEXT_SECONDARY)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)

@@ -85,6 +85,17 @@ class ChatStore(private val paths: EnvPaths) {
         }
     }
 
+    /** Remove one bubble (long-press menu). Returns false when the id is
+     *  not in the store (e.g. the unsaved welcome bubble). */
+    fun remove(id: String): Boolean {
+        synchronized(lock) {
+            ensureLoaded()
+            val removed = messages.removeAll { it.id == id }
+            if (removed) saveLocked()
+            return removed
+        }
+    }
+
     fun clear() {
         synchronized(lock) {
             // Mark loaded first: clearing before the first load must not
@@ -102,8 +113,13 @@ class ChatStore(private val paths: EnvPaths) {
         if (!historyFile.isFile) return
         val parsed = runCatching {
             val arr = JSONArray(historyFile.readText())
+            val seenIds = HashSet<String>()
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
+                // Duplicate ids would make bubble lookup/update hit the
+                // wrong row; keep the first copy only.
+                val mid = obj.optString("id", "")
+                if (mid.isNotEmpty() && !seenIds.add(mid)) continue
                 messages.add(
                     ChatMessage(
                         id = obj.optString("id", UUID.randomUUID().toString()),
@@ -142,7 +158,18 @@ class ChatStore(private val paths: EnvPaths) {
                 val obj = JSONObject()
                 obj.put("id", m.id)
                 obj.put("isUser", m.isUser)
-                obj.put("text", m.text)
+                // Cap what is persisted per bubble: one giant pasted log
+                // or runaway reply must not bloat the history file and
+                // slow every launch. In-memory text stays whole.
+                obj.put(
+                    "text",
+                    if (m.text.length > MAX_PERSISTED_CHARS) {
+                        m.text.take(MAX_PERSISTED_CHARS) +
+                            "\n\n[Baaki hissa history me save nahi hua — bahut lamba tha.]"
+                    } else {
+                        m.text
+                    },
+                )
                 obj.put("agentLabel", m.agentLabel)
                 obj.put("isStreaming", m.isStreaming)
                 obj.put("createdAt", m.createdAt)
@@ -165,5 +192,9 @@ class ChatStore(private val paths: EnvPaths) {
                 tmp.delete()
             }
         }
+    }
+
+    companion object {
+        private const val MAX_PERSISTED_CHARS = 60_000
     }
 }
