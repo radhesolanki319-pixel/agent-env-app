@@ -738,11 +738,18 @@ class MainActivity : Activity() {
             setOnLongClickListener {
                 val rawText = app.chatStore.list().firstOrNull { it.id == msg.id }?.text
                     ?: text.toString()
-                val options = arrayOf("Copy karo", "Yeh message hatao")
+                // Own messages can also be loaded back into the composer
+                // to fix a typo and resend (the old bubble stays; the
+                // resend is a new message, history is never rewritten).
+                val options = if (msg.isUser) {
+                    arrayOf("Copy karo", "Badal kar dobara bhejo", "Share karo", "Yeh message hatao")
+                } else {
+                    arrayOf("Copy karo", "Share karo", "Yeh message hatao")
+                }
                 android.app.AlertDialog.Builder(this@MainActivity)
                     .setItems(options) { _, which ->
-                        when (which) {
-                            0 -> {
+                        when (options[which]) {
+                            "Copy karo" -> {
                                 val cm = getSystemService(
                                     android.content.Context.CLIPBOARD_SERVICE,
                                 ) as android.content.ClipboardManager
@@ -754,7 +761,29 @@ class MainActivity : Activity() {
                                     android.widget.Toast.LENGTH_SHORT,
                                 ).show()
                             }
-                            1 -> {
+                            "Badal kar dobara bhejo" -> {
+                                if (bridge.isRunning()) {
+                                    android.widget.Toast.makeText(
+                                        this@MainActivity,
+                                        "Jawab abhi aa raha hai — pehle Stop karo",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                } else {
+                                    inputField.setText(rawText)
+                                    inputField.setSelection(inputField.text.length)
+                                    inputField.requestFocus()
+                                }
+                            }
+                            "Share karo" -> {
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, rawText)
+                                }
+                                runCatching {
+                                    startActivity(Intent.createChooser(share, "Message share karo"))
+                                }
+                            }
+                            "Yeh message hatao" -> {
                                 if (msg.id == activeBubbleId) {
                                     android.widget.Toast.makeText(
                                         this@MainActivity,
@@ -961,7 +990,24 @@ class MainActivity : Activity() {
                 val input = contentResolver.openInputStream(uri)
                     ?: error("File nahi khuli")
                 try {
-                    input.use { src -> target.outputStream().use { src.copyTo(it) } }
+                    // Enforce the cap during the copy too: some providers
+                    // report no SIZE (-1), and an uncapped copy of a huge
+                    // file would fill app storage before any check fired.
+                    input.use { src ->
+                        target.outputStream().use { dst ->
+                            val buf = ByteArray(64 * 1024)
+                            var copied = 0L
+                            while (true) {
+                                val read = src.read(buf)
+                                if (read < 0) break
+                                copied += read
+                                if (copied > 25L * 1024 * 1024) {
+                                    error("File bahut badi hai (25 MB se zyada) — chhoti file bhejo")
+                                }
+                                dst.write(buf, 0, read)
+                            }
+                        }
+                    }
                 } catch (e: Exception) {
                     target.delete() // never leave a partial attachment behind
                     throw e

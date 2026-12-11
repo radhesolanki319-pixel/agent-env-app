@@ -132,6 +132,10 @@ class ChatStore(private val paths: EnvPaths) {
                 )
             }
         }
+        // A hand-edited or restored history file could hold far more
+        // than the save path ever writes; keep only the newest 200 so
+        // launch never builds thousands of bubble views.
+        while (messages.size > 200) messages.removeAt(0)
         if (parsed.isFailure) {
             // Never silently overwrite an unreadable history: keep the
             // original bytes aside so nothing is lost for good, then
