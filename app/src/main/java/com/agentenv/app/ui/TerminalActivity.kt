@@ -33,6 +33,11 @@ class TerminalActivity : Activity() {
     private lateinit var commandInput: EditText
 
     private val outputBuffer = StringBuilder()
+    // Own command history (pipe mode has no shell history, and even PTY
+    // history is invisible): Pichhla/Agla chips cycle submitted commands
+    // back into the input box, newest last. Persisted across launches.
+    private val commandHistory = ArrayList<String>()
+    private var historyIndex = -1
     private var ptySession: PtySession? = null
     private var fallbackProcess: Process? = null
     private var stdinStream: OutputStream? = null
@@ -42,6 +47,7 @@ class TerminalActivity : Activity() {
         app = application as AgentEnvApp
         runner = ShellRunner(app.paths)
 
+        loadCommandHistory()
         setContentView(buildRootView())
         startShellSession()
         // One-tap flows (e.g. Settings -> Antigravity Sign-in) pass a command
@@ -146,6 +152,9 @@ class TerminalActivity : Activity() {
         quickBar.addView(makeChip("Health") { sendLine("which bash node npm claude agy dpkg; claude --version 2>&1; agy --version 2>&1") }, spacedLp())
         quickBar.addView(makeChip("Crash Log") { sendLine("cat \"\$HOME/.agentenv/logs/last-crash.txt\" 2>/dev/null || echo no-crash-recorded") }, spacedLp())
         quickBar.addView(makeChip("Setup Log") { sendLine("tail -n 40 \"\$HOME/.agentenv/logs/setup.log\"") }, spacedLp())
+        quickBar.addView(makeChip("Pichhla") { stepHistory(-1) }, spacedLp())
+        quickBar.addView(makeChip("Agla") { stepHistory(1) }, spacedLp())
+        quickBar.addView(makeChip("Copy") { copyOutput() }, spacedLp())
         val quickScroll = android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             setBackgroundColor(UiTheme.SURFACE)
@@ -281,7 +290,86 @@ class TerminalActivity : Activity() {
     private fun submitCommand() {
         val cmd = commandInput.text.toString()
         commandInput.setText("")
+        val trimmed = cmd.trim()
+        if (trimmed.isNotEmpty() && commandHistory.lastOrNull() != trimmed) {
+            commandHistory.add(trimmed)
+            while (commandHistory.size > 100) commandHistory.removeAt(0)
+            saveCommandHistory()
+        }
+        historyIndex = -1
         sendLine(cmd)
+    }
+
+    private fun stepHistory(delta: Int) {
+        if (commandHistory.isEmpty()) return
+        historyIndex = when {
+            historyIndex < 0 && delta < 0 -> commandHistory.lastIndex
+            historyIndex < 0 -> return
+            historyIndex + delta > commandHistory.lastIndex -> -1
+            else -> (historyIndex + delta).coerceAtLeast(0)
+        }
+        if (historyIndex < 0) {
+            commandInput.setText("")
+            return
+        }
+        commandInput.setText(commandHistory[historyIndex])
+        commandInput.setSelection(commandInput.text.length)
+    }
+
+    private fun copyOutput() {
+        val text = outputBuffer.toString().takeLast(20_000)
+        if (text.isBlank()) return
+        val clipboard = getSystemService(android.content.ClipboardManager::class.java)
+        if (clipboard == null) {
+            android.widget.Toast.makeText(this, "Copy nahi ho paya", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        clipboard.setPrimaryClip(android.content.ClipData.newPlainText("terminal", text))
+        android.widget.Toast.makeText(this, "Terminal output copy ho gaya", android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private fun historyFile() = java.io.File(app.paths.agentEnvDir, "terminal_history.txt")
+
+    private fun loadCommandHistory() {
+        runCatching {
+            val f = historyFile()
+            if (f.isFile) commandHistory.addAll(
+                f.readLines().filter { it.isNotBlank() }.takeLast(100)
+                    .map { unescapeHistory(it) }
+            )
+        }
+    }
+
+    private fun unescapeHistory(line: String): String {
+        val out = StringBuilder()
+        var i = 0
+        while (i < line.length) {
+            if (line[i] == '\\' && i + 1 < line.length) {
+                when (line[i + 1]) {
+                    'n' -> { out.append('\n'); i += 2 }
+                    '\\' -> { out.append('\\'); i += 2 }
+                    else -> { out.append(line[i]); i++ }
+                }
+            } else {
+                out.append(line[i]); i++
+            }
+        }
+        return out.toString()
+    }
+
+    private fun saveCommandHistory() {
+        runCatching {
+            app.paths.agentEnvDir.mkdirs()
+            val encoded = commandHistory.joinToString("\n") {
+                it.replace("\\", "\\\\").replace("\n", "\\n")
+            }
+            val tmp = java.io.File(app.paths.agentEnvDir, "terminal_history.txt.tmp")
+            tmp.writeText(encoded)
+            if (!tmp.renameTo(historyFile())) {
+                historyFile().writeText(encoded)
+                tmp.delete()
+            }
+        }
     }
 
     private fun sendLine(line: String) {

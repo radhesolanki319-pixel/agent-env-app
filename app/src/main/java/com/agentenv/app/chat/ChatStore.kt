@@ -96,7 +96,7 @@ class ChatStore(private val paths: EnvPaths) {
         if (loaded) return
         loaded = true
         if (!historyFile.isFile) return
-        runCatching {
+        val parsed = runCatching {
             val arr = JSONArray(historyFile.readText())
             for (i in 0 until arr.length()) {
                 val obj = arr.getJSONObject(i)
@@ -112,11 +112,25 @@ class ChatStore(private val paths: EnvPaths) {
                 )
             }
         }
+        if (parsed.isFailure) {
+            // Never silently overwrite an unreadable history: keep the
+            // original bytes aside so nothing is lost for good, then
+            // start clean (a half-written file from a killed process
+            // must not wedge every future launch).
+            messages.clear()
+            runCatching {
+                val bad = File(paths.agentEnvDir, "chat_history.bad.json")
+                historyFile.copyTo(bad, overwrite = true)
+            }
+        }
     }
 
     private fun saveLocked() {
         runCatching {
             paths.agentEnvDir.mkdirs()
+            // Bound in-memory growth too, not just the file: a very long
+            // session must not hold every bubble forever.
+            while (messages.size > 200) messages.removeAt(0)
             val arr = JSONArray()
             val tail = if (messages.size > 100) messages.subList(messages.size - 100, messages.size) else messages
             for (m in tail) {
@@ -130,7 +144,22 @@ class ChatStore(private val paths: EnvPaths) {
                 obj.put("createdAt", m.createdAt)
                 arr.put(obj)
             }
-            historyFile.writeText(arr.toString())
+            // Atomic replace: write beside the target, then rename over
+            // it, so a kill mid-write leaves either the old or the new
+            // complete file — never a torn one.
+            val tmp = File(paths.agentEnvDir, "chat_history.json.tmp")
+            java.io.FileOutputStream(tmp).use { out ->
+                out.write(arr.toString().toByteArray(Charsets.UTF_8))
+                out.flush()
+                out.fd.sync()
+            }
+            if (!tmp.renameTo(historyFile)) {
+                // Rename within one directory should not fail; if it
+                // does, keep the tmp file for manual recovery instead
+                // of tearing the live history with a direct write.
+                tmp.copyTo(File(paths.agentEnvDir, "chat_history.recovery.json"), overwrite = true)
+                tmp.delete()
+            }
         }
     }
 }
