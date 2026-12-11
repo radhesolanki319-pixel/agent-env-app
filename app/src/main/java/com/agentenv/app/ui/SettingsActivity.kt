@@ -476,9 +476,26 @@ class SettingsActivity : Activity() {
         }
         return runCatching {
             val proc = runner.startProcess(runner.buildBashCommandSpec(cmd, cfg, app.paths.homeDir))
-            val out = proc.inputStream.bufferedReader().readText()
-            proc.waitFor()
-            OutputSanitizer.cleanChunk(out).trim()
+            // A wedged CLI (e.g. agy --version hanging) must not hang
+            // the health check / test report forever: read on a side
+            // thread, give it 20s, then kill and report partial output.
+            val outRef = java.util.concurrent.atomic.AtomicReference("")
+            val reader = thread(isDaemon = true) {
+                runCatching { outRef.set(proc.inputStream.bufferedReader().readText()) }
+            }
+            reader.join(20_000)
+            val timedOut = reader.isAlive
+            if (timedOut) {
+                runCatching { proc.destroy() }
+                reader.join(2_000)
+                if (proc.isAlive) runCatching { proc.destroyForcibly() }
+            } else {
+                proc.waitFor()
+            }
+            val clean = OutputSanitizer.cleanChunk(outRef.get()).trim()
+            if (timedOut) {
+                (clean + "\nHEALTH_TIMEOUT=20s (koi CLI atka hua hai)").trim()
+            } else clean
         }.getOrElse { "Health check failed: ${it.message}" }
     }
 

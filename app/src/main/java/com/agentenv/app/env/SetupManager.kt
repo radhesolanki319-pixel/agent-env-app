@@ -44,6 +44,11 @@ class SetupManager(
     @Volatile
     private var running = false
 
+    // Set when the user taps Retry while an automatic retry wait is in
+    // progress, so the wait ends immediately instead of doing nothing.
+    @Volatile
+    private var wakeRetry = false
+
     fun addListener(listener: (SetupState) -> Unit) {
         listeners.add(listener)
         listener(currentState)
@@ -57,47 +62,91 @@ class SetupManager(
         installer.isBootstrapped() && paths.setupDoneMarker.isFile
 
     fun ensureReadyAsync(forceToolSetup: Boolean = false) {
-        if (running) return
+        if (running) {
+            // A manual Retry tap during the automatic-retry wait should
+            // skip the wait, not be silently ignored.
+            wakeRetry = true
+            return
+        }
         running = true
+        wakeRetry = false
         SetupService.start(context)
         executor.execute {
             try {
-                val config = settings.load()
-                if (!installer.isBootstrapped()) {
-                    updateState(SetupPhase.EXTRACTING, "Setting up Linux environment...")
-                    installer.installIfNeeded(config) { msg ->
-                        updateState(SetupPhase.EXTRACTING, msg)
+                // Setup must be automatic (user does zero manual steps):
+                // a network hiccup mid-install retries by itself with
+                // backoff instead of parking on FAILED until the user
+                // notices and taps Retry. The script is idempotent, so
+                // re-running it only redoes the missing pieces.
+                val waitsSec = listOf(45, 90, 180)
+                var attempt = 0
+                while (true) {
+                    attempt++
+                    val failure = runSetupOnce(forceToolSetup)
+                    if (failure == null) break
+                    if (attempt > waitsSec.size) {
+                        updateState(SetupPhase.FAILED, failure)
+                        break
                     }
-                } else {
-                    paths.ensureBaseDirs()
-                    paths.syncProviderFiles(config)
-                    LinkerShimGenerator.ensureShims(paths)
+                    val waitSec = waitsSec[attempt - 1]
+                    appendLog("Setup attempt $attempt failed; auto-retry in ${waitSec}s")
+                    updateState(
+                        SetupPhase.INSTALLING_TOOLS,
+                        "Setup atka (network?) — ${waitSec}s me khud dobara koshish karega. Retry dabane se turant hoga.",
+                    )
+                    waitOrWake(waitSec)
                 }
-
-                if (forceToolSetup || !paths.setupDoneMarker.isFile) {
-                    updateState(SetupPhase.INSTALLING_TOOLS, "Installing Node, Claude Code 2.1.112, and agy...")
-                    val ok = runSetupScript(config)
-                    LinkerShimGenerator.ensureShims(paths, force = true)
-                    if (ok) {
-                        paths.setupDoneMarker.writeText("ok\n")
-                        updateState(SetupPhase.READY, "Environment ready (Claude Code 2.1.112 + agy)")
-                    } else {
-                        updateState(
-                            SetupPhase.FAILED,
-                            "Tool setup incomplete (open Terminal or Settings to retry).",
-                        )
-                    }
-                } else {
-                    updateState(SetupPhase.READY, "Environment ready")
-                }
-            } catch (t: Throwable) {
-                appendLog("ERROR: ${t.message ?: t.javaClass.simpleName}")
-                updateState(SetupPhase.FAILED, "Setup error: ${t.message ?: "unknown error"}")
             } finally {
                 running = false
                 SetupService.stop(context)
             }
         }
+    }
+
+    // Returns null on success, or the user-facing failure message.
+    private fun runSetupOnce(forceToolSetup: Boolean): String? {
+        return try {
+            val config = settings.load()
+            if (!installer.isBootstrapped()) {
+                updateState(SetupPhase.EXTRACTING, "Setting up Linux environment...")
+                installer.installIfNeeded(config) { msg ->
+                    updateState(SetupPhase.EXTRACTING, msg)
+                }
+            } else {
+                paths.ensureBaseDirs()
+                paths.syncProviderFiles(config)
+                LinkerShimGenerator.ensureShims(paths)
+            }
+
+            if (forceToolSetup || !paths.setupDoneMarker.isFile) {
+                updateState(SetupPhase.INSTALLING_TOOLS, "Installing Node, Claude Code 2.1.112, and agy...")
+                val ok = runSetupScript(config)
+                LinkerShimGenerator.ensureShims(paths, force = true)
+                if (ok) {
+                    paths.setupDoneMarker.writeText("ok\n")
+                    updateState(SetupPhase.READY, "Environment ready (Claude Code 2.1.112 + agy)")
+                    null
+                } else {
+                    "Tool setup incomplete (open Terminal or Settings to retry)."
+                }
+            } else {
+                updateState(SetupPhase.READY, "Environment ready")
+                null
+            }
+        } catch (t: Throwable) {
+            appendLog("ERROR: ${t.message ?: t.javaClass.simpleName}")
+            "Setup error: ${t.message ?: "unknown error"}"
+        }
+    }
+
+    private fun waitOrWake(seconds: Int) {
+        var waitedMs = 0L
+        val totalMs = seconds * 1000L
+        while (waitedMs < totalMs && !wakeRetry) {
+            Thread.sleep(500)
+            waitedMs += 500
+        }
+        wakeRetry = false
     }
 
     fun syncProviderNow() {

@@ -11,6 +11,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class ChatAgentBridge(
     private val paths: EnvPaths,
@@ -62,6 +63,43 @@ class ChatAgentBridge(
     }
 
     private val stopRequested = AtomicBoolean(false)
+
+    // Inactivity watchdog: a hung CLI (dead network, wedged provider)
+    // must not leave the chat on "Thinking..." forever with only Stop
+    // as an escape. If the agent prints nothing at all for this long,
+    // kill it and surface a retryable error. Long tool runs still emit
+    // stream-json events, so silence this long means genuinely stuck.
+    private val inactivityLimitMs = 12 * 60 * 1000L
+
+    private inner class Watchdog(private val process: Process) {
+        val lastLineAt = AtomicLong(System.currentTimeMillis())
+        val timedOut = AtomicBoolean(false)
+        @Volatile var done = false
+
+        fun start() {
+            executor.execute {
+                while (!done && process.isAlive) {
+                    Thread.sleep(15_000)
+                    if (!done && process.isAlive &&
+                        System.currentTimeMillis() - lastLineAt.get() > inactivityLimitMs
+                    ) {
+                        timedOut.set(true)
+                        runCatching { process.destroy() }
+                        Thread.sleep(400)
+                        if (process.isAlive) runCatching { process.destroyForcibly() }
+                        break
+                    }
+                }
+            }
+        }
+
+        fun touch() = lastLineAt.set(System.currentTimeMillis())
+        fun finish() { done = true }
+    }
+
+    private val timeoutError =
+        "Agent 12 minute se bilkul chup tha (network/provider atka lagta hai), " +
+            "isliye turn band kar diya. Dobara bhejne ke liye neeche tap karo."
 
     fun isRunning(): Boolean = activeProcess?.isAlive == true
 
@@ -138,6 +176,7 @@ class ChatAgentBridge(
         val spec = runner.buildBashCommandSpec(claudeCmd, config, paths.homeDir)
         val process = runner.startProcess(spec)
         activeProcess = process
+        val watchdog = Watchdog(process).also { it.start() }
         runCatching { process.outputStream.close() }
 
         val accumulated = StringBuilder()
@@ -147,6 +186,7 @@ class ChatAgentBridge(
         BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
             while (true) {
                 val rawLine = reader.readLine() ?: break
+                watchdog.touch()
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
                 if (!line.startsWith("{")) {
@@ -217,9 +257,14 @@ class ChatAgentBridge(
         }
 
         val exitCode = process.waitFor()
+        watchdog.finish()
         if (stopRequested.get()) {
             val partial = accumulated.toString().trim()
             onDone(if (partial.isNotEmpty()) "$partial\n\n[Stopped]" else "[Stopped]", null)
+            return
+        }
+        if (watchdog.timedOut.get()) {
+            onDone(accumulated.toString().trim(), timeoutError)
             return
         }
         if (streamError != null) {
@@ -266,6 +311,7 @@ class ChatAgentBridge(
         val spec = runner.buildBashCommandSpec(cmd, config, paths.homeDir)
         val process = runner.startProcess(spec)
         activeProcess = process
+        val watchdog = Watchdog(process).also { it.start() }
 
         val requestLine = JSONObject()
             .put("event", "user")
@@ -282,6 +328,7 @@ class ChatAgentBridge(
         BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
             while (true) {
                 val rawLine = reader.readLine() ?: break
+                watchdog.touch()
                 val line = rawLine.trim()
                 if (line.isEmpty()) continue
                 if (!line.startsWith("{")) {
@@ -338,9 +385,14 @@ class ChatAgentBridge(
         }
 
         val exitCode = runCatching { process.waitFor() }.getOrDefault(-1)
+        watchdog.finish()
         if (stopRequested.get()) {
             val partial = accumulated.toString().trim()
             onDone(if (partial.isNotEmpty()) "$partial\n\n[Stopped]" else "[Stopped]", null)
+            return
+        }
+        if (watchdog.timedOut.get()) {
+            onDone(accumulated.toString().trim(), timeoutError)
             return
         }
         if (streamError != null) {
