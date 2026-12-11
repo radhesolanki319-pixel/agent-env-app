@@ -2,6 +2,7 @@ package com.agentenv.app.env
 
 import android.content.Context
 import android.os.Handler
+import android.os.StatFs
 import android.os.Looper
 import android.system.Os
 import com.agentenv.app.config.AppSettings
@@ -73,6 +74,24 @@ class SetupManager(
         SetupService.start(context)
         executor.execute {
             try {
+                // Low-storage preflight: bootstrap + Node + Claude + agy
+                // need roughly 700 MB. Failing halfway with a cryptic apt
+                // error (and auto-retrying it 3x) helps nobody — say the
+                // real reason once, clearly, before starting. Skipped
+                // when setup already finished (nothing big left to write).
+                if (!isFullyReady()) {
+                    val freeMb = runCatching {
+                        StatFs(paths.filesDir.absolutePath).availableBytes / (1024 * 1024)
+                    }.getOrDefault(Long.MAX_VALUE)
+                    if (freeMb < 700) {
+                        appendLog("Setup blocked: only ${freeMb}MB free, need ~700MB")
+                        updateState(
+                            SetupPhase.FAILED,
+                            "Phone me jagah kam hai (${freeMb} MB khaali, setup ko ~700 MB chahiye). Kuch jagah khaali karke Retry dabao.",
+                        )
+                        return@execute
+                    }
+                }
                 // Setup must be automatic (user does zero manual steps):
                 // a network hiccup mid-install retries by itself with
                 // backoff instead of parking on FAILED until the user

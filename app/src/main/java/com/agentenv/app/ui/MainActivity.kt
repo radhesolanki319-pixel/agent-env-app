@@ -477,7 +477,7 @@ class MainActivity : Activity() {
         for (m in items) {
             addBubbleView(m)
         }
-        scrollToBottom()
+        scrollToBottom(force = true)
     }
 
     private fun onSendOrStop() {
@@ -514,7 +514,7 @@ class MainActivity : Activity() {
         activeBubbleId = agentMsg.id
         addBubbleView(agentMsg)
         setStreamingUi(true)
-        scrollToBottom()
+        scrollToBottom(force = true)
         // Keep the app alive through a long agent turn (paired release in onDone).
         SetupService.acquire(this, "Agent is working")
 
@@ -647,8 +647,22 @@ class MainActivity : Activity() {
         messageList.addView(row)
     }
 
-    private fun scrollToBottom() {
-        scrollView.post { scrollView.fullScroll(View.FOCUS_DOWN) }
+    // force=true: always jump (first load, own send). Otherwise only
+    // follow the stream when the user is already near the bottom —
+    // yanking the view down on every streamed chunk while they are
+    // reading older messages above is infuriating.
+    private fun scrollToBottom(force: Boolean = false) {
+        scrollView.post {
+            if (force || isNearBottom()) {
+                scrollView.fullScroll(View.FOCUS_DOWN)
+            }
+        }
+    }
+
+    private fun isNearBottom(): Boolean {
+        val child = scrollView.getChildAt(0) ?: return true
+        val remaining = child.height - (scrollView.scrollY + scrollView.height)
+        return remaining < dp(240)
     }
 
     // Voice reply (Settings toggle, default off): reads the finished

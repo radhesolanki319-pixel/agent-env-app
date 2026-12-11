@@ -130,18 +130,28 @@ class TerminalActivity : Activity() {
         scrollView.addView(outputView)
         root.addView(scrollView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Quick helper bar
+        // Quick helper bar (scrollable sideways: phone keyboards have no
+        // Esc / arrow / Ctrl keys, and agy login + apt prompts need them)
         val quickBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(UiTheme.SURFACE)
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
         quickBar.addView(makeChip("Ctrl+C") { sendCtrlC() })
+        quickBar.addView(makeChip("Esc") { sendRaw("\u001B") }, spacedLp())
+        quickBar.addView(makeChip("↑") { sendRaw("\u001B[A") }, spacedLp())
+        quickBar.addView(makeChip("↓") { sendRaw("\u001B[B") }, spacedLp())
         quickBar.addView(makeChip("Tab") { sendRaw("\t") }, spacedLp())
+        quickBar.addView(makeChip("Ctrl+D") { sendRaw("\u0004") }, spacedLp())
         quickBar.addView(makeChip("Health") { sendLine("which bash node npm claude agy dpkg; claude --version 2>&1; agy --version 2>&1") }, spacedLp())
         quickBar.addView(makeChip("Crash Log") { sendLine("cat \"\$HOME/.agentenv/logs/last-crash.txt\" 2>/dev/null || echo no-crash-recorded") }, spacedLp())
         quickBar.addView(makeChip("Setup Log") { sendLine("tail -n 40 \"\$HOME/.agentenv/logs/setup.log\"") }, spacedLp())
-        root.addView(quickBar)
+        val quickScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setBackgroundColor(UiTheme.SURFACE)
+            addView(quickBar)
+        }
+        root.addView(quickScroll)
 
         // Command input bar
         val inputRow = LinearLayout(this).apply {
